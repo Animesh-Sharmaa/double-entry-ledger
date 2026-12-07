@@ -1,4 +1,4 @@
-.PHONY: up down logs ps test lint format format-check typecheck check
+.PHONY: up down logs ps migrate migrate-down test lint format format-check typecheck check
 
 ifeq ($(OS),Windows_NT)
 VENV_BIN := .venv/Scripts
@@ -21,6 +21,12 @@ logs:
 
 ps:
 	docker compose ps
+
+migrate:
+	$(PYTHON) -m alembic upgrade head
+
+migrate-down:
+	$(PYTHON) -m alembic downgrade -1
 
 test:
 	$(PYTHON) -m pytest

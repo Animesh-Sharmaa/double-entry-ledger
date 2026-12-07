@@ -55,6 +55,11 @@ jobs:
       - name: Run mypy type checks
         run: make typecheck
 
+      - name: Run database migrations
+        env:
+          DATABASE_URL: postgresql://ledger:ledger_ci_password@localhost:5432/ledger
+        run: make migrate
+
       - name: Run pytest against PostgreSQL
         env:
           APP_ENV: test
