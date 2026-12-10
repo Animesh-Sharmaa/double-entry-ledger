@@ -12,7 +12,7 @@ from app.api.ledger import router as ledger_router
 from app.api.transfers import router as transfers_router
 from app.config import Settings, get_settings
 from app.db.pool import close_pool, create_pool
-from app.db.transaction import DatabaseUnavailableError
+from app.db.transaction import DatabaseConcurrencyError, DatabaseUnavailableError
 from app.domain.exceptions import DomainError
 from app.services.accounts import (
     AccountConflictError,
@@ -81,6 +81,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         _request: Request, _exc: DatabaseUnavailableError
     ) -> JSONResponse:
         return JSONResponse(status_code=503, content={"detail": "Database is unavailable."})
+
+    @application.exception_handler(DatabaseConcurrencyError)
+    async def database_concurrency_handler(
+        _request: Request, _exc: DatabaseConcurrencyError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "The database is busy; the operation was rolled back."},
+            headers={"Retry-After": "1"},
+        )
 
     @application.exception_handler(AccountConsistencyError)
     async def account_consistency_handler(

@@ -4,7 +4,7 @@
 
 A double-entry ledger backend service designed so that money is never created or lost, even under concurrent requests, retries, and failures.
 
-> **Current Status:** Step 22 (Deposits, Withdrawals, and Read APIs) — Deposits and withdrawals post balanced entries atomically; transactions and account entry history are queryable.
+> **Current Status:** Step 23 (Concurrency Control) — Balance-changing operations lock accounts in UUID order, with PostgreSQL timeouts and concurrent integration coverage.
 
 ## Technology Stack
 
@@ -95,6 +95,10 @@ Successful transfers return `201 Created`. Unknown accounts return `404`; invali
 Movement requests contain `account_id`, positive `amount_minor`, and an optional `description`. Each successful movement and both balance updates commit in one transaction scope. The seeded `cash-in/out` account currently supports USD; movements in another currency return `422` until a corresponding system account is provisioned through the existing seed/schema policy.
 
 Entry history accepts `limit` from 1 to 100 (default 50), an opaque `cursor`, `from_date` (inclusive), `to_date` (exclusive), and `transaction_type` (`deposit`, `withdrawal`, `transfer`, or `reversal`). Dates must include a timezone and `from_date` must precede `to_date`. Malformed cursors and invalid filters return `422`; an unknown account returns `404`.
+
+## Concurrency and Database Timeouts
+
+Transfers, deposits, and withdrawals lock all affected `account_balances` rows with `SELECT ... FOR UPDATE` in ascending account UUID order. Each operation validates and updates balances while holding those locks, then commits the transaction header, entries, and balance changes together. PostgreSQL enforces configurable `DB_LOCK_TIMEOUT_MS` (default 2000) and `DB_STATEMENT_TIMEOUT_MS` (default 10000). Lock timeouts, statement timeouts, and detected deadlocks preserve their SQLSTATE in persistence errors and return `503` after rollback.
 
 ## Prerequisites
 

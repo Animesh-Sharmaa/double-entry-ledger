@@ -3,6 +3,7 @@
 import logging
 
 import psycopg
+from psycopg.conninfo import make_conninfo
 from psycopg_pool import ConnectionPool, PoolTimeout
 
 from app.config import Settings
@@ -11,9 +12,13 @@ logger = logging.getLogger(__name__)
 
 
 def create_pool(settings: Settings) -> ConnectionPool[psycopg.Connection]:
-    """Create an unopened synchronous Psycopg 3 connection pool."""
+    """Create an unopened pool with bounded PostgreSQL lock and statement waits."""
+    options = (
+        f"-c lock_timeout={settings.db_lock_timeout_ms}ms "
+        f"-c statement_timeout={settings.db_statement_timeout_ms}ms"
+    )
     return ConnectionPool(
-        conninfo=settings.database_url,
+        conninfo=make_conninfo(settings.database_url, options=options),
         min_size=settings.db_pool_min_size,
         max_size=settings.db_pool_max_size,
         timeout=settings.db_pool_timeout_seconds,
