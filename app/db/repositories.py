@@ -1,0 +1,408 @@
+"""Parameterized Psycopg repositories for the ledger schema."""
+
+import uuid
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from datetime import datetime
+from typing import cast
+
+import psycopg
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+
+from app.domain.entities import Account, AccountStatus, Entry, Transaction, TransactionType
+from app.domain.money import Money
+
+Row = dict[str, object]
+
+
+def _row(cursor: psycopg.Cursor[Row]) -> Row | None:
+    """Fetch a dictionary row with a type suitable for mapping into domain objects."""
+    return cursor.fetchone()
+
+
+def _account_from_row(row: Row) -> Account:
+    return Account(
+        id=cast(uuid.UUID, row["id"]),
+        name=cast(str, row["name"]),
+        currency=cast(str, row["currency"]),
+        overdraft_limit_minor=cast(int, row["overdraft_limit_minor"]),
+        status=AccountStatus(cast(str, row["status"])),
+        is_system=cast(bool, row["is_system"]),
+        created_at=cast(datetime, row["created_at"]),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class AccountBalance:
+    """Persisted balance snapshot corresponding to an account."""
+
+    account_id: uuid.UUID
+    balance_minor: int
+    overdraft_limit_minor: int
+    version: int
+    updated_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class IdempotencyRecord:
+    """Stored idempotency request and optional response fields."""
+
+    client_id: str
+    key: str
+    request_hash: str
+    response_status: int | None
+    response_body: Mapping[str, object] | None
+    created_at: datetime
+
+
+def _balance_from_row(row: Row) -> AccountBalance:
+    return AccountBalance(
+        account_id=cast(uuid.UUID, row["account_id"]),
+        balance_minor=cast(int, row["balance_minor"]),
+        overdraft_limit_minor=cast(int, row["overdraft_limit_minor"]),
+        version=cast(int, row["version"]),
+        updated_at=cast(datetime, row["updated_at"]),
+    )
+
+
+class AccountRepository:
+    """Persistence operations for accounts."""
+
+    @staticmethod
+    def create(connection: psycopg.Connection, account: Account) -> Account:
+        """Insert an account; create its balance row separately in the same transaction."""
+        with connection.cursor(row_factory=dict_row) as cursor:
+            cursor.execute(
+                """
+                INSERT INTO accounts (id, name, currency, overdraft_limit_minor, status, is_system)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                RETURNING id, name, currency, overdraft_limit_minor, status, is_system, created_at
+                """,
+                (
+                    account.id,
+                    account.name,
+                    account.currency,
+                    account.overdraft_limit_minor,
+                    account.status.value,
+                    account.is_system,
+                ),
+            )
+            row = _row(cursor)
+        if row is None:
+            raise psycopg.DatabaseError("Account insert returned no row.")
+        return _account_from_row(row)
+
+    @staticmethod
+    def get_by_id(connection: psycopg.Connection, account_id: uuid.UUID) -> Account | None:
+        """Fetch an account by its UUID."""
+        with connection.cursor(row_factory=dict_row) as cursor:
+            cursor.execute(
+                """
+                SELECT id, name, currency, overdraft_limit_minor, status, is_system, created_at
+                FROM accounts
+                WHERE id = %s
+                """,
+                (account_id,),
+            )
+            row = _row(cursor)
+        return None if row is None else _account_from_row(row)
+
+
+class AccountBalanceRepository:
+    """Persistence operations for materialized account balances and row locks."""
+
+    @staticmethod
+    def create_for_account(
+        connection: psycopg.Connection, account_id: uuid.UUID, *, balance_minor: int = 0
+    ) -> AccountBalance | None:
+        """Create a balance row using the overdraft limit configured on its account."""
+        with connection.cursor(row_factory=dict_row) as cursor:
+            cursor.execute(
+                """
+                INSERT INTO account_balances (account_id, balance_minor, overdraft_limit_minor)
+                SELECT id, %s, overdraft_limit_minor
+                FROM accounts
+                WHERE id = %s
+                RETURNING account_id, balance_minor, overdraft_limit_minor, version, updated_at
+                """,
+                (balance_minor, account_id),
+            )
+            row = _row(cursor)
+        return None if row is None else _balance_from_row(row)
+
+    @staticmethod
+    def get_by_account_id(
+        connection: psycopg.Connection, account_id: uuid.UUID
+    ) -> AccountBalance | None:
+        """Fetch a balance row without locking it."""
+        with connection.cursor(row_factory=dict_row) as cursor:
+            cursor.execute(
+                """
+                SELECT account_id, balance_minor, overdraft_limit_minor, version, updated_at
+                FROM account_balances
+                WHERE account_id = %s
+                """,
+                (account_id,),
+            )
+            row = _row(cursor)
+        return None if row is None else _balance_from_row(row)
+
+    @staticmethod
+    def update_balance(
+        connection: psycopg.Connection, account_id: uuid.UUID, balance_minor: int
+    ) -> AccountBalance | None:
+        """Update a balance and increment its version, subject to database constraints."""
+        with connection.cursor(row_factory=dict_row) as cursor:
+            cursor.execute(
+                """
+                UPDATE account_balances
+                SET balance_minor = %s, version = version + 1, updated_at = now()
+                WHERE account_id = %s
+                RETURNING account_id, balance_minor, overdraft_limit_minor, version, updated_at
+                """,
+                (balance_minor, account_id),
+            )
+            row = _row(cursor)
+        return None if row is None else _balance_from_row(row)
+
+    @staticmethod
+    def lock_by_account_ids(
+        connection: psycopg.Connection, account_ids: Iterable[uuid.UUID]
+    ) -> tuple[AccountBalance, ...]:
+        """Lock requested balance rows in UUID order to avoid opposite-order deadlocks.
+
+        Missing IDs are omitted from the returned tuple; callers can compare the returned IDs
+        with their request and decide how to report missing accounts.
+        """
+        ordered_ids = tuple(sorted(set(account_ids), key=lambda account_id: account_id.int))
+        if not ordered_ids:
+            return ()
+
+        with connection.cursor(row_factory=dict_row) as cursor:
+            cursor.execute(
+                """
+                SELECT account_id, balance_minor, overdraft_limit_minor, version, updated_at
+                FROM account_balances
+                WHERE account_id = ANY(%s)
+                ORDER BY account_id
+                FOR UPDATE
+                """,
+                (list(ordered_ids),),
+            )
+            rows = cast(list[Row], cursor.fetchall())
+        return tuple(_balance_from_row(row) for row in rows)
+
+
+class EntryRepository:
+    """Persistence operations for immutable ledger entries."""
+
+    @staticmethod
+    def create_many(connection: psycopg.Connection, entries: Iterable[Entry]) -> tuple[Entry, ...]:
+        """Insert entry lines and return their database IDs and timestamps."""
+        created: list[Entry] = []
+        with connection.cursor(row_factory=dict_row) as cursor:
+            for entry in entries:
+                cursor.execute(
+                    """
+                    INSERT INTO entries (transaction_id, account_id, amount_minor)
+                    VALUES (%s, %s, %s)
+                    RETURNING id, created_at
+                    """,
+                    (entry.transaction_id, entry.account_id, entry.amount.amount_minor),
+                )
+                row = _row(cursor)
+                if row is None:
+                    raise psycopg.DatabaseError("Entry insert returned no row.")
+                created.append(
+                    Entry(
+                        transaction_id=entry.transaction_id,
+                        account_id=entry.account_id,
+                        amount=entry.amount,
+                        id=cast(int, row["id"]),
+                        created_at=cast(datetime, row["created_at"]),
+                    )
+                )
+        return tuple(created)
+
+    @staticmethod
+    def get_for_transaction(
+        connection: psycopg.Connection, transaction_id: uuid.UUID
+    ) -> tuple[Entry, ...]:
+        """Fetch a transaction's entries with currency from their account rows."""
+        with connection.cursor(row_factory=dict_row) as cursor:
+            cursor.execute(
+                """
+                SELECT e.id, e.transaction_id, e.account_id, e.amount_minor, e.created_at,
+                       a.currency
+                FROM entries AS e
+                JOIN accounts AS a ON a.id = e.account_id
+                WHERE e.transaction_id = %s
+                ORDER BY e.id
+                """,
+                (transaction_id,),
+            )
+            rows = cast(list[Row], cursor.fetchall())
+        return tuple(
+            Entry(
+                id=cast(int, row["id"]),
+                transaction_id=cast(uuid.UUID, row["transaction_id"]),
+                account_id=cast(uuid.UUID, row["account_id"]),
+                amount=Money(cast(int, row["amount_minor"]), cast(str, row["currency"])),
+                created_at=cast(datetime, row["created_at"]),
+            )
+            for row in rows
+        )
+
+
+class TransactionRepository:
+    """Persistence operations for immutable transaction headers."""
+
+    @staticmethod
+    def create(
+        connection: psycopg.Connection,
+        transaction: Transaction,
+        *,
+        client_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> uuid.UUID:
+        """Insert a transaction header; insert its entries before the enclosing commit."""
+        metadata = dict(transaction.metadata or {})
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO transactions (
+                    id, type, client_id, idempotency_key, reverses_transaction_id,
+                    description, metadata
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                RETURNING id
+                """,
+                (
+                    transaction.id,
+                    transaction.type.value,
+                    client_id,
+                    idempotency_key,
+                    transaction.reverses_transaction_id,
+                    transaction.description,
+                    Jsonb(metadata),
+                ),
+            )
+            row = cursor.fetchone()
+        if row is None:
+            raise psycopg.DatabaseError("Transaction insert returned no row.")
+        return cast(uuid.UUID, row[0])
+
+    @staticmethod
+    def get_by_id(connection: psycopg.Connection, transaction_id: uuid.UUID) -> Transaction | None:
+        """Fetch a transaction and its immutable entries."""
+        with connection.cursor(row_factory=dict_row) as cursor:
+            cursor.execute(
+                """
+                SELECT id, type, reverses_transaction_id, description, metadata, created_at
+                FROM transactions
+                WHERE id = %s
+                """,
+                (transaction_id,),
+            )
+            row = _row(cursor)
+        if row is None:
+            return None
+
+        metadata_value = row["metadata"]
+        metadata = cast(Mapping[str, object], metadata_value)
+        return Transaction(
+            id=cast(uuid.UUID, row["id"]),
+            type=TransactionType(cast(str, row["type"])),
+            entries=EntryRepository.get_for_transaction(connection, transaction_id),
+            reverses_transaction_id=cast(uuid.UUID | None, row["reverses_transaction_id"]),
+            description=cast(str | None, row["description"]),
+            metadata=metadata,
+            created_at=cast(datetime, row["created_at"]),
+        )
+
+
+class IdempotencyKeyRepository:
+    """Basic persistence operations for idempotency-key records.
+
+    This repository only stores and retrieves records. Request replay policy and concurrent
+    duplicate handling belong to the later idempotency roadmap step.
+    """
+
+    @staticmethod
+    def create(
+        connection: psycopg.Connection,
+        *,
+        client_id: str,
+        key: str,
+        request_hash: str,
+    ) -> IdempotencyRecord:
+        """Insert a request key before its response is known."""
+        with connection.cursor(row_factory=dict_row) as cursor:
+            cursor.execute(
+                """
+                INSERT INTO idempotency_keys (client_id, key, request_hash)
+                VALUES (%s, %s, %s)
+                RETURNING client_id, key, request_hash, response_status, response_body, created_at
+                """,
+                (client_id, key, request_hash),
+            )
+            row = _row(cursor)
+        if row is None:
+            raise psycopg.DatabaseError("Idempotency-key insert returned no row.")
+        return _idempotency_from_row(row)
+
+    @staticmethod
+    def get(
+        connection: psycopg.Connection, *, client_id: str, key: str
+    ) -> IdempotencyRecord | None:
+        """Fetch a stored request key."""
+        with connection.cursor(row_factory=dict_row) as cursor:
+            cursor.execute(
+                """
+                SELECT client_id, key, request_hash, response_status, response_body, created_at
+                FROM idempotency_keys
+                WHERE client_id = %s AND key = %s
+                """,
+                (client_id, key),
+            )
+            row = _row(cursor)
+        return None if row is None else _idempotency_from_row(row)
+
+    @staticmethod
+    def save_response(
+        connection: psycopg.Connection,
+        *,
+        client_id: str,
+        key: str,
+        response_status: int,
+        response_body: Mapping[str, object],
+    ) -> IdempotencyRecord | None:
+        """Store a response for a key; return None if the key does not exist."""
+        with connection.cursor(row_factory=dict_row) as cursor:
+            cursor.execute(
+                """
+                UPDATE idempotency_keys
+                SET response_status = %s, response_body = %s
+                WHERE client_id = %s AND key = %s
+                RETURNING client_id, key, request_hash, response_status, response_body, created_at
+                """,
+                (response_status, Jsonb(dict(response_body)), client_id, key),
+            )
+            row = _row(cursor)
+        return None if row is None else _idempotency_from_row(row)
+
+
+def _idempotency_from_row(row: Row) -> IdempotencyRecord:
+    response_body_value = row["response_body"]
+    response_body = (
+        None if response_body_value is None else cast(Mapping[str, object], response_body_value)
+    )
+    return IdempotencyRecord(
+        client_id=cast(str, row["client_id"]),
+        key=cast(str, row["key"]),
+        request_hash=cast(str, row["request_hash"]),
+        response_status=cast(int | None, row["response_status"]),
+        response_body=response_body,
+        created_at=cast(datetime, row["created_at"]),
+    )

@@ -21,6 +21,11 @@ def create_pool(settings: Settings) -> ConnectionPool[psycopg.Connection]:
     )
 
 
+def close_pool(pool: ConnectionPool[psycopg.Connection]) -> None:
+    """Close the pool and wait for its worker threads to finish."""
+    pool.close(timeout=5.0)
+
+
 def check_db_connection(pool: ConnectionPool[psycopg.Connection]) -> bool:
     """Verify PostgreSQL connectivity by executing a lightweight SELECT 1."""
     try:

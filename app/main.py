@@ -7,7 +7,7 @@ from fastapi import FastAPI
 
 from app.api.health import router as health_router
 from app.config import Settings, get_settings
-from app.db.pool import create_pool
+from app.db.pool import close_pool, create_pool
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -17,12 +17,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         pool = create_pool(resolved_settings)
-        pool.open(wait=False)
         application.state.db_pool = pool
         try:
+            pool.open(wait=False)
             yield
         finally:
-            pool.close()
+            try:
+                close_pool(pool)
+            finally:
+                del application.state.db_pool
 
     application = FastAPI(
         title=resolved_settings.app_name,

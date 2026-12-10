@@ -4,7 +4,7 @@
 
 A double-entry ledger backend service designed so that money is never created or lost, even under concurrent requests, retries, and failures.
 
-> **Current Status:** Step 16 (CI Pipeline Skeleton) — GitHub Actions CI workflow (`.github/workflows/ci.yml`) running Ruff lint/format, mypy, and pytest against a PostgreSQL 16 service container.
+> **Current Status:** Step 19 (Persistence Layer) — Psycopg connection pooling, transaction scopes, parameterized repositories, and ordered balance-row locking are implemented. PostgreSQL integration tests require a reachable database with migrations applied.
 
 ## Technology Stack
 
@@ -41,6 +41,12 @@ A double-entry ledger backend service designed so that money is never created or
 ├── .env.example
 └── .pre-commit-config.yaml
 ```
+
+## Persistence Layer
+
+Application SQL lives in `app/db/`. Repositories accept an existing Psycopg connection so a service can coordinate multiple reads and writes inside one `transaction_scope`. Successful scopes commit; exceptions roll back and are re-raised. The account-balance repository locks requested rows in account UUID order, so callers using the same rows in opposite directions acquire locks consistently.
+
+The persistence layer covers accounts, balance snapshots, transactions, entries, and idempotency-key records. It does not implement transfer orchestration or idempotency replay policy.
 
 ## Prerequisites
 
@@ -118,6 +124,7 @@ make down
 ## Running Tests and Quality Checks
 
 ```bash
+make migrate
 make lint
 make format-check
 make typecheck
