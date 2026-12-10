@@ -1,0 +1,200 @@
+"""HTTP schemas and routes for cash movements and ledger reads."""
+
+from datetime import datetime
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from pydantic import BaseModel, Field, StringConstraints
+
+from app.db.transaction import DatabaseUnavailableError
+from app.domain.entities import Entry, Transaction, TransactionType
+from app.domain.money import BIGINT_MAX
+from app.services.ledger import (
+    EntryPage,
+    LedgerMovementService,
+    LedgerReadService,
+    MovementResult,
+)
+
+router = APIRouter(tags=["ledger"])
+
+MovementAmount = Annotated[int, Field(strict=True, gt=0, le=BIGINT_MAX)]
+MovementDescription = Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)]
+
+
+class MovementCreateRequest(BaseModel):
+    """Positive amount and customer account details for a deposit or withdrawal."""
+
+    account_id: UUID
+    amount_minor: MovementAmount
+    description: MovementDescription | None = None
+
+
+class LedgerEntryResponse(BaseModel):
+    """One persisted, signed posting line."""
+
+    id: int
+    transaction_id: UUID
+    account_id: UUID
+    amount_minor: int
+    currency: str
+    created_at: datetime
+
+
+class MovementResponse(BaseModel):
+    """Committed cash movement and both balanced ledger entries."""
+
+    id: UUID
+    type: TransactionType
+    account_id: UUID
+    amount_minor: int
+    currency: str
+    description: str | None
+    created_at: datetime
+    entries: tuple[LedgerEntryResponse, LedgerEntryResponse]
+
+
+class TransactionResponse(BaseModel):
+    """Transaction header and all associated ledger entries."""
+
+    id: UUID
+    type: TransactionType
+    description: str | None
+    created_at: datetime
+    entries: tuple[LedgerEntryResponse, ...]
+
+
+class AccountEntryResponse(LedgerEntryResponse):
+    """Account history entry including its transaction category."""
+
+    type: TransactionType
+
+
+class AccountEntryPageResponse(BaseModel):
+    """Page of account history and optional next-page cursor."""
+
+    entries: tuple[AccountEntryResponse, ...]
+    next_cursor: str | None
+
+
+def get_movement_service(request: Request) -> LedgerMovementService:
+    pool = getattr(request.app.state, "db_pool", None)
+    if pool is None:
+        raise DatabaseUnavailableError("The database connection pool is not available.")
+    return LedgerMovementService(pool)
+
+
+def get_read_service(request: Request) -> LedgerReadService:
+    pool = getattr(request.app.state, "db_pool", None)
+    if pool is None:
+        raise DatabaseUnavailableError("The database connection pool is not available.")
+    return LedgerReadService(pool)
+
+
+def _entry_response(entry: Entry) -> LedgerEntryResponse:
+    if entry.id is None or entry.created_at is None:
+        raise RuntimeError("The persisted ledger entry response is incomplete.")
+    return LedgerEntryResponse(
+        id=entry.id,
+        transaction_id=entry.transaction_id,
+        account_id=entry.account_id,
+        amount_minor=entry.amount.amount_minor,
+        currency=entry.amount.currency,
+        created_at=entry.created_at,
+    )
+
+
+def _movement_response(result: MovementResult) -> MovementResponse:
+    transaction = result.transaction
+    if transaction.created_at is None or len(transaction.entries) != 2:
+        raise RuntimeError("The persisted movement response is incomplete.")
+    return MovementResponse(
+        id=transaction.id,
+        type=transaction.type,
+        account_id=result.account_id,
+        amount_minor=result.amount.amount_minor,
+        currency=result.amount.currency,
+        description=transaction.description,
+        created_at=transaction.created_at,
+        entries=(_entry_response(transaction.entries[0]), _entry_response(transaction.entries[1])),
+    )
+
+
+def _transaction_response(transaction: Transaction) -> TransactionResponse:
+    if transaction.created_at is None:
+        raise RuntimeError("The persisted transaction response is incomplete.")
+    return TransactionResponse(
+        id=transaction.id,
+        type=transaction.type,
+        description=transaction.description,
+        created_at=transaction.created_at,
+        entries=tuple(_entry_response(entry) for entry in transaction.entries),
+    )
+
+
+@router.post("/deposits", response_model=MovementResponse, status_code=status.HTTP_201_CREATED)
+def create_deposit(
+    payload: MovementCreateRequest,
+    service: Annotated[LedgerMovementService, Depends(get_movement_service)],
+) -> MovementResponse:
+    result = service.deposit(
+        account_id=payload.account_id,
+        amount_minor=payload.amount_minor,
+        description=payload.description,
+    )
+    return _movement_response(result)
+
+
+@router.post("/withdrawals", response_model=MovementResponse, status_code=status.HTTP_201_CREATED)
+def create_withdrawal(
+    payload: MovementCreateRequest,
+    service: Annotated[LedgerMovementService, Depends(get_movement_service)],
+) -> MovementResponse:
+    result = service.withdraw(
+        account_id=payload.account_id,
+        amount_minor=payload.amount_minor,
+        description=payload.description,
+    )
+    return _movement_response(result)
+
+
+@router.get("/transactions/{transaction_id}", response_model=TransactionResponse)
+def get_transaction(
+    transaction_id: UUID,
+    service: Annotated[LedgerReadService, Depends(get_read_service)],
+) -> TransactionResponse:
+    return _transaction_response(service.get_transaction(transaction_id))
+
+
+@router.get("/accounts/{account_id}/entries", response_model=AccountEntryPageResponse)
+def list_account_entries(
+    account_id: UUID,
+    service: Annotated[LedgerReadService, Depends(get_read_service)],
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    cursor: str | None = None,
+    from_date: datetime | None = None,
+    to_date: datetime | None = None,
+    transaction_type: TransactionType | None = None,
+) -> AccountEntryPageResponse:
+    if from_date is not None and (from_date.tzinfo is None or from_date.utcoffset() is None):
+        raise HTTPException(status_code=422, detail="from_date must include a timezone.")
+    if to_date is not None and (to_date.tzinfo is None or to_date.utcoffset() is None):
+        raise HTTPException(status_code=422, detail="to_date must include a timezone.")
+    if from_date is not None and to_date is not None and from_date >= to_date:
+        raise HTTPException(status_code=422, detail="from_date must be earlier than to_date.")
+    page: EntryPage = service.list_account_entries(
+        account_id,
+        limit=limit,
+        cursor=cursor,
+        from_date=from_date,
+        to_date=to_date,
+        transaction_type=transaction_type,
+    )
+    return AccountEntryPageResponse(
+        entries=tuple(
+            AccountEntryResponse(**_entry_response(entry).model_dump(), type=entry_type)
+            for entry, entry_type in page.items
+        ),
+        next_cursor=page.next_cursor,
+    )

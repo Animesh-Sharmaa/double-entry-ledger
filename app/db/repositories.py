@@ -108,6 +108,21 @@ class AccountRepository:
             row = _row(cursor)
         return None if row is None else _account_from_row(row)
 
+    @staticmethod
+    def get_system_account(connection: psycopg.Connection, currency: str) -> Account | None:
+        """Find the existing cash-in/out system account for a currency, if seeded."""
+        with connection.cursor(row_factory=dict_row) as cursor:
+            cursor.execute(
+                """
+                SELECT id, name, currency, overdraft_limit_minor, status, is_system, created_at
+                FROM accounts
+                WHERE is_system = TRUE AND name = %s AND currency = %s
+                """,
+                ("cash-in/out", currency),
+            )
+            row = _row(cursor)
+        return None if row is None else _account_from_row(row)
+
 
 class AccountBalanceRepository:
     """Persistence operations for materialized account balances and row locks."""
@@ -250,6 +265,64 @@ class EntryRepository:
                 account_id=cast(uuid.UUID, row["account_id"]),
                 amount=Money(cast(int, row["amount_minor"]), cast(str, row["currency"])),
                 created_at=cast(datetime, row["created_at"]),
+            )
+            for row in rows
+        )
+
+    @staticmethod
+    def list_for_account(
+        connection: psycopg.Connection,
+        account_id: uuid.UUID,
+        *,
+        limit: int,
+        cursor_created_at: datetime | None = None,
+        cursor_id: int | None = None,
+        from_date: datetime | None = None,
+        to_date: datetime | None = None,
+        transaction_type: TransactionType | None = None,
+    ) -> tuple[tuple[Entry, TransactionType], ...]:
+        """Read an account's entry page in descending keyset order."""
+        predicates = ["e.account_id = %s"]
+        parameters: list[object] = [account_id]
+        if from_date is not None:
+            predicates.append("e.created_at >= %s")
+            parameters.append(from_date)
+        if to_date is not None:
+            predicates.append("e.created_at < %s")
+            parameters.append(to_date)
+        if transaction_type is not None:
+            predicates.append("t.type = %s")
+            parameters.append(transaction_type.value)
+        if cursor_created_at is not None and cursor_id is not None:
+            predicates.append("(e.created_at, e.id) < (%s, %s)")
+            parameters.extend((cursor_created_at, cursor_id))
+        parameters.append(limit)
+
+        with connection.cursor(row_factory=dict_row) as cursor:
+            cursor.execute(
+                f"""
+                SELECT e.id, e.transaction_id, e.account_id, e.amount_minor, e.created_at,
+                       a.currency, t.type AS transaction_type
+                FROM entries AS e
+                JOIN accounts AS a ON a.id = e.account_id
+                JOIN transactions AS t ON t.id = e.transaction_id
+                WHERE {' AND '.join(predicates)}
+                ORDER BY e.created_at DESC, e.id DESC
+                LIMIT %s
+                """,
+                parameters,
+            )
+            rows = cast(list[Row], cursor.fetchall())
+        return tuple(
+            (
+                Entry(
+                    id=cast(int, row["id"]),
+                    transaction_id=cast(uuid.UUID, row["transaction_id"]),
+                    account_id=cast(uuid.UUID, row["account_id"]),
+                    amount=Money(cast(int, row["amount_minor"]), cast(str, row["currency"])),
+                    created_at=cast(datetime, row["created_at"]),
+                ),
+                TransactionType(cast(str, row["transaction_type"])),
             )
             for row in rows
         )

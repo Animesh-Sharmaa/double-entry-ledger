@@ -4,7 +4,7 @@
 
 A double-entry ledger backend service designed so that money is never created or lost, even under concurrent requests, retries, and failures.
 
-> **Current Status:** Step 21 (Core Transfers) — Single-threaded transfers validate both accounts, post balanced ledger entries, update stored balances, and commit atomically.
+> **Current Status:** Step 22 (Deposits, Withdrawals, and Read APIs) — Deposits and withdrawals post balanced entries atomically; transactions and account entry history are queryable.
 
 ## Technology Stack
 
@@ -84,6 +84,17 @@ Example request:
 ```
 
 Successful transfers return `201 Created`. Unknown accounts return `404`; invalid transfers, including insufficient funds, return `422`.
+
+## Deposits, Withdrawals, and Ledger Reads
+
+- `POST /deposits` credits an active account and posts the matching debit to the existing `cash-in/out` system account.
+- `POST /withdrawals` debits an active account within its overdraft limit and posts the matching credit to `cash-in/out`.
+- `GET /transactions/{transaction_id}` returns the transaction and its ledger entries.
+- `GET /accounts/{account_id}/entries` returns account history in descending `(created_at, id)` order with keyset pagination.
+
+Movement requests contain `account_id`, positive `amount_minor`, and an optional `description`. Each successful movement and both balance updates commit in one transaction scope. The seeded `cash-in/out` account currently supports USD; movements in another currency return `422` until a corresponding system account is provisioned through the existing seed/schema policy.
+
+Entry history accepts `limit` from 1 to 100 (default 50), an opaque `cursor`, `from_date` (inclusive), `to_date` (exclusive), and `transaction_type` (`deposit`, `withdrawal`, `transfer`, or `reversal`). Dates must include a timezone and `from_date` must precede `to_date`. Malformed cursors and invalid filters return `422`; an unknown account returns `404`.
 
 ## Prerequisites
 

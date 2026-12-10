@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 
 from app.api.accounts import router as accounts_router
 from app.api.health import router as health_router
+from app.api.ledger import router as ledger_router
 from app.api.transfers import router as transfers_router
 from app.config import Settings, get_settings
 from app.db.pool import close_pool, create_pool
@@ -18,6 +19,12 @@ from app.services.accounts import (
     AccountConsistencyError,
     AccountDataError,
     AccountNotFoundError,
+)
+from app.services.ledger import (
+    InvalidEntryCursorError,
+    LedgerIntegrityError,
+    TransactionNotFoundError,
+    UnsupportedSystemCurrencyError,
 )
 from app.services.transfers import TransferConflictError, TransferIntegrityError
 
@@ -46,6 +53,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     application.include_router(accounts_router)
     application.include_router(transfers_router)
+    application.include_router(ledger_router)
     application.include_router(health_router)
 
     @application.exception_handler(AccountNotFoundError)
@@ -97,6 +105,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             status_code=500,
             content={"detail": "Transfer could not satisfy ledger integrity constraints."},
         )
+
+    @application.exception_handler(TransactionNotFoundError)
+    async def transaction_not_found_handler(
+        _request: Request, exc: TransactionNotFoundError
+    ) -> JSONResponse:
+        return JSONResponse(status_code=404, content={"detail": str(exc)})
+
+    @application.exception_handler(UnsupportedSystemCurrencyError)
+    async def unsupported_system_currency_handler(
+        _request: Request, exc: UnsupportedSystemCurrencyError
+    ) -> JSONResponse:
+        return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+    @application.exception_handler(InvalidEntryCursorError)
+    async def invalid_entry_cursor_handler(
+        _request: Request, exc: InvalidEntryCursorError
+    ) -> JSONResponse:
+        return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+    @application.exception_handler(LedgerIntegrityError)
+    async def ledger_integrity_handler(
+        _request: Request, _exc: LedgerIntegrityError
+    ) -> JSONResponse:
+        return JSONResponse(status_code=500, content={"detail": "Ledger integrity check failed."})
 
     return application
 
