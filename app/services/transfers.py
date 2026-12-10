@@ -18,6 +18,12 @@ from app.domain.entities import Account, Entry, Transaction, TransactionType
 from app.domain.money import Money
 from app.domain.validation import validate_transfer
 from app.services.accounts import AccountConsistencyError, AccountNotFoundError
+from app.services.idempotency import (
+    IdempotencyContext,
+    StoredHttpResponse,
+    claim_idempotency_response,
+    store_idempotency_response,
+)
 
 
 class TransferConflictError(RuntimeError):
@@ -53,67 +59,65 @@ class TransferService:
         description: str | None = None,
     ) -> TransferResult:
         """Validate, post, and persist a balanced transfer in one database transaction."""
+        result = self._execute_transfer(
+            source_account_id=source_account_id,
+            destination_account_id=destination_account_id,
+            amount_minor=amount_minor,
+            description=description,
+            idempotency=None,
+        )
+        if isinstance(result, StoredHttpResponse):
+            raise RuntimeError("A non-idempotent transfer returned a stored response.")
+        return result
+
+    def transfer_idempotent(
+        self,
+        *,
+        source_account_id: uuid.UUID,
+        destination_account_id: uuid.UUID,
+        amount_minor: int,
+        description: str | None,
+        idempotency: IdempotencyContext[TransferResult],
+    ) -> StoredHttpResponse:
+        """Return the prior response or atomically store one with a new transfer."""
+        result = self._execute_transfer(
+            source_account_id=source_account_id,
+            destination_account_id=destination_account_id,
+            amount_minor=amount_minor,
+            description=description,
+            idempotency=idempotency,
+        )
+        if not isinstance(result, StoredHttpResponse):
+            raise RuntimeError("An idempotent transfer did not return its stored response.")
+        return result
+
+    def _execute_transfer(
+        self,
+        *,
+        source_account_id: uuid.UUID,
+        destination_account_id: uuid.UUID,
+        amount_minor: int,
+        description: str | None,
+        idempotency: IdempotencyContext[TransferResult] | None,
+    ) -> TransferResult | StoredHttpResponse:
         try:
             with transaction_scope(self._pool) as connection:
-                source = AccountRepository.get_by_id(connection, source_account_id)
-                destination = AccountRepository.get_by_id(connection, destination_account_id)
-                if source is None:
-                    raise AccountNotFoundError(f"Account {source_account_id} does not exist.")
-                if destination is None:
-                    raise AccountNotFoundError(f"Account {destination_account_id} does not exist.")
+                if idempotency is not None:
+                    replay = claim_idempotency_response(connection, idempotency)
+                    if replay is not None:
+                        return replay
 
-                balances = AccountBalanceRepository.lock_by_account_ids(
-                    connection, (source_account_id, destination_account_id)
-                )
-                balances_by_id = {balance.account_id: balance for balance in balances}
-                source_balance = balances_by_id.get(source_account_id)
-                destination_balance = balances_by_id.get(destination_account_id)
-                if source_balance is None or destination_balance is None:
-                    raise AccountConsistencyError("An account is missing its balance row.")
-
-                amount = Money(
-                    amount_minor=amount_minor, currency=source.currency
-                ).require_positive()
-                validate_transfer(
-                    source=source,
-                    destination=destination,
-                    amount=amount,
-                    source_balance_minor=source_balance.balance_minor,
-                )
-
-                new_source_balance = Money(source_balance.balance_minor, source.currency) - amount
-                new_destination_balance = (
-                    Money(destination_balance.balance_minor, destination.currency) + amount
-                )
-                transaction_id = uuid.uuid4()
-                transaction = Transaction(
-                    id=transaction_id,
-                    type=TransactionType.TRANSFER,
+                result = self._post_transfer(
+                    connection,
+                    source_account_id=source_account_id,
+                    destination_account_id=destination_account_id,
+                    amount_minor=amount_minor,
                     description=description,
-                    entries=(
-                        Entry(
-                            transaction_id=transaction_id,
-                            account_id=source_account_id,
-                            amount=-amount,
-                        ),
-                        Entry(
-                            transaction_id=transaction_id,
-                            account_id=destination_account_id,
-                            amount=amount,
-                        ),
-                    ),
                 )
-
-                TransactionRepository.create(connection, transaction)
-                EntryRepository.create_many(connection, transaction.entries)
-                self._update_balance(connection, source, new_source_balance, source_balance)
-                self._update_balance(
-                    connection, destination, new_destination_balance, destination_balance
-                )
-
-                persisted_transaction = TransactionRepository.get_by_id(connection, transaction_id)
-                if persisted_transaction is None:
-                    raise TransferIntegrityError("The transfer transaction could not be reloaded.")
+                if idempotency is not None:
+                    response_body = idempotency.response_factory(result)
+                    return store_idempotency_response(connection, idempotency, response_body)
+                return result
         except psycopg.errors.UniqueViolation as exc:
             raise TransferConflictError("A conflicting transaction record already exists.") from exc
         except psycopg.errors.CheckViolation as exc:
@@ -121,6 +125,63 @@ class TransferService:
                 "The transfer violates a ledger database constraint."
             ) from exc
 
+    def _post_transfer(
+        self,
+        connection: psycopg.Connection,
+        *,
+        source_account_id: uuid.UUID,
+        destination_account_id: uuid.UUID,
+        amount_minor: int,
+        description: str | None,
+    ) -> TransferResult:
+        """Apply the transfer while its caller owns the encompassing transaction."""
+        source = AccountRepository.get_by_id(connection, source_account_id)
+        destination = AccountRepository.get_by_id(connection, destination_account_id)
+        if source is None:
+            raise AccountNotFoundError(f"Account {source_account_id} does not exist.")
+        if destination is None:
+            raise AccountNotFoundError(f"Account {destination_account_id} does not exist.")
+
+        balances = AccountBalanceRepository.lock_by_account_ids(
+            connection, (source_account_id, destination_account_id)
+        )
+        balances_by_id = {balance.account_id: balance for balance in balances}
+        source_balance = balances_by_id.get(source_account_id)
+        destination_balance = balances_by_id.get(destination_account_id)
+        if source_balance is None or destination_balance is None:
+            raise AccountConsistencyError("An account is missing its balance row.")
+
+        amount = Money(amount_minor=amount_minor, currency=source.currency).require_positive()
+        validate_transfer(
+            source=source,
+            destination=destination,
+            amount=amount,
+            source_balance_minor=source_balance.balance_minor,
+        )
+
+        new_source_balance = Money(source_balance.balance_minor, source.currency) - amount
+        new_destination_balance = (
+            Money(destination_balance.balance_minor, destination.currency) + amount
+        )
+        transaction_id = uuid.uuid4()
+        transaction = Transaction(
+            id=transaction_id,
+            type=TransactionType.TRANSFER,
+            description=description,
+            entries=(
+                Entry(transaction_id, source_account_id, -amount),
+                Entry(transaction_id, destination_account_id, amount),
+            ),
+        )
+
+        TransactionRepository.create(connection, transaction)
+        EntryRepository.create_many(connection, transaction.entries)
+        self._update_balance(connection, source, new_source_balance, source_balance)
+        self._update_balance(connection, destination, new_destination_balance, destination_balance)
+
+        persisted_transaction = TransactionRepository.get_by_id(connection, transaction_id)
+        if persisted_transaction is None:
+            raise TransferIntegrityError("The transfer transaction could not be reloaded.")
         return TransferResult(
             transaction=persisted_transaction,
             source_account_id=source_account_id,

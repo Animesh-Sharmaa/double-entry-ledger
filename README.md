@@ -4,7 +4,7 @@
 
 A double-entry ledger backend service designed so that money is never created or lost, even under concurrent requests, retries, and failures.
 
-> **Current Status:** Step 23 (Concurrency Control) — Balance-changing operations lock accounts in UUID order, with PostgreSQL timeouts and concurrent integration coverage.
+> **Current Status:** Step 24 (Idempotency) — Transfer, deposit, and withdrawal requests replay the original result for repeated keys.
 
 ## Technology Stack
 
@@ -99,6 +99,14 @@ Entry history accepts `limit` from 1 to 100 (default 50), an opaque `cursor`, `f
 ## Concurrency and Database Timeouts
 
 Transfers, deposits, and withdrawals lock all affected `account_balances` rows with `SELECT ... FOR UPDATE` in ascending account UUID order. Each operation validates and updates balances while holding those locks, then commits the transaction header, entries, and balance changes together. PostgreSQL enforces configurable `DB_LOCK_TIMEOUT_MS` (default 2000) and `DB_STATEMENT_TIMEOUT_MS` (default 10000). Lock timeouts, statement timeouts, and detected deadlocks preserve their SQLSTATE in persistence errors and return `503` after rollback.
+
+## Idempotency
+
+`POST /transfers`, `POST /deposits`, and `POST /withdrawals` require an `Idempotency-Key` header containing 1–255 ASCII letters, digits, dots, underscores, colons, or hyphens. Without authentication or client identities, keys share one service-wide scope. The key, SHA-256 request hash, HTTP status, and JSON response body live in `idempotency_keys`; this dedicated table is authoritative. The older nullable key columns on `transactions` remain for compatibility and are no longer read or written by application code.
+
+The hash uses the validated operation name and Pydantic-normalized business fields serialized as compact JSON with sorted keys and null fields omitted. Equivalent validated payloads therefore hash the same regardless of input JSON key order. A live key with a different hash returns `409`. Key claims, financial writes, and the completed replay response commit in the same transaction. PostgreSQL uniqueness serializes simultaneous requests using a key; no separately committed in-progress marker exists.
+
+Keys are retained for 24 hours from the latest successful claim. After that window, the same key is treated as new and may execute the financial operation again. Schedule `python -m app.maintenance` at least daily to remove expired key/response records in bounded batches; cleanup skips locked rows and never deletes financial transactions or entries. The Alembic retention migration adds a creation-time index, permits the cleanup role to delete only idempotency records, and checks at commit that newly claimed keys have a complete response. It does not remove existing financial data.
 
 ## Prerequisites
 

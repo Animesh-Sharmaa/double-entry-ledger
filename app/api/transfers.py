@@ -4,18 +4,29 @@ from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Request, status
+from fastapi import APIRouter, Depends, Header, Request, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, StringConstraints
 
 from app.db.transaction import DatabaseUnavailableError
 from app.domain.entities import TransactionType
 from app.domain.money import BIGINT_MAX
+from app.services.idempotency import IdempotencyContext, StoredHttpResponse, hash_request
 from app.services.transfers import TransferResult, TransferService
 
 router = APIRouter(tags=["transfers"])
 
 TransferAmount = Annotated[int, Field(strict=True, gt=0, le=BIGINT_MAX)]
 TransferDescription = Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)]
+IdempotencyKeyHeader = Annotated[
+    str,
+    Header(
+        alias="Idempotency-Key",
+        min_length=1,
+        max_length=255,
+        pattern=r"^[A-Za-z0-9._:-]+$",
+    ),
+]
 
 
 class TransferCreateRequest(BaseModel):
@@ -82,16 +93,33 @@ def _response(result: TransferResult) -> TransferResponse:
     )
 
 
+def _response_body(result: TransferResult) -> dict[str, object]:
+    """Serialize the API response while the financial transaction is still open."""
+    return _response(result).model_dump(mode="json")
+
+
+def _stored_response(response: StoredHttpResponse) -> JSONResponse:
+    return JSONResponse(status_code=response.status_code, content=dict(response.body))
+
+
 @router.post("/transfers", response_model=TransferResponse, status_code=status.HTTP_201_CREATED)
 def create_transfer(
     payload: TransferCreateRequest,
+    idempotency_key: IdempotencyKeyHeader,
     service: Annotated[TransferService, Depends(get_transfer_service)],
-) -> TransferResponse:
-    """Execute one atomic transfer and return its persisted ledger postings."""
-    result = service.transfer(
+) -> JSONResponse:
+    """Execute once per Idempotency-Key and replay the stored transfer response."""
+    result = service.transfer_idempotent(
         source_account_id=payload.source_account_id,
         destination_account_id=payload.destination_account_id,
         amount_minor=payload.amount_minor,
         description=payload.description,
+        idempotency=IdempotencyContext(
+            key=idempotency_key,
+            request_hash=hash_request(
+                "transfer", payload.model_dump(mode="json", exclude_none=True)
+            ),
+            response_factory=_response_body,
+        ),
     )
-    return _response(result)
+    return _stored_response(result)

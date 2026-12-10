@@ -69,6 +69,10 @@ def _read_balances(account_ids: tuple[uuid.UUID, ...]) -> dict[uuid.UUID, int]:
     return {row[0]: row[1] for row in rows}
 
 
+def _idempotency_headers() -> dict[str, str]:
+    return {"Idempotency-Key": str(uuid.uuid4())}
+
+
 def test_successful_transfer_posts_two_balanced_entries_and_updates_balances(
     api_client: TestClient,
 ) -> None:
@@ -84,6 +88,7 @@ def test_successful_transfer_posts_two_balanced_entries_and_updates_balances(
             "amount_minor": 150,
             "description": description,
         },
+        headers=_idempotency_headers(),
     )
 
     assert response.status_code == 201
@@ -133,6 +138,7 @@ def test_unknown_source_or_destination_returns_404(
                 "destination_account_id": str(destination_id),
                 "amount_minor": 1,
             },
+            headers=_idempotency_headers(),
         )
         assert response.status_code == 404
     finally:
@@ -149,6 +155,7 @@ def test_transfer_rejects_same_source_and_destination(api_client: TestClient) ->
                 "destination_account_id": str(account.id),
                 "amount_minor": 1,
             },
+            headers=_idempotency_headers(),
         )
         assert response.status_code == 422
     finally:
@@ -173,6 +180,7 @@ def test_transfer_rejects_inactive_accounts(api_client: TestClient, inactive_sid
                 "destination_account_id": str(destination.id),
                 "amount_minor": 1,
             },
+            headers=_idempotency_headers(),
         )
         assert response.status_code == 422
     finally:
@@ -190,6 +198,7 @@ def test_transfer_rejects_currency_mismatch(api_client: TestClient) -> None:
                 "destination_account_id": str(destination.id),
                 "amount_minor": 1,
             },
+            headers=_idempotency_headers(),
         )
         assert response.status_code == 422
     finally:
@@ -205,6 +214,7 @@ def test_transfer_rejects_non_positive_amount(api_client: TestClient, amount_min
             "destination_account_id": str(uuid.uuid4()),
             "amount_minor": amount_minor,
         },
+        headers=_idempotency_headers(),
     )
 
     assert response.status_code == 422
@@ -222,6 +232,7 @@ def test_transfer_rejects_amount_beyond_overdraft_limit(api_client: TestClient) 
                 "amount_minor": 151,
                 "description": f"step21-insufficient-{uuid.uuid4()}",
             },
+            headers=_idempotency_headers(),
         )
         assert response.status_code == 422
         assert _read_balances((source.id, destination.id)) == {
@@ -261,6 +272,7 @@ def test_intermediate_balance_failure_rolls_back_transaction_entries_and_first_u
                 "amount_minor": 100,
                 "description": description,
             },
+            headers=_idempotency_headers(),
         )
 
         assert response.status_code == 500

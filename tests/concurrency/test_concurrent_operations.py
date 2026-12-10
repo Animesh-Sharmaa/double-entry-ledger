@@ -302,7 +302,9 @@ def test_lock_timeout_rolls_back_and_maps_to_service_unavailable() -> None:
                 LedgerMovementService(pool).deposit(account_id=account.id, amount_minor=5)
             assert captured.value.sqlstate == "55P03"
             response = client.post(
-                "/deposits", json={"account_id": str(account.id), "amount_minor": 5}
+                "/deposits",
+                json={"account_id": str(account.id), "amount_minor": 5},
+                headers={"Idempotency-Key": str(uuid.uuid4())},
             )
             assert response.status_code == 503
             assert response.headers["retry-after"] == "1"

@@ -56,6 +56,14 @@ class IdempotencyRecord:
     created_at: datetime
 
 
+@dataclass(frozen=True, slots=True)
+class IdempotencyClaim:
+    """A newly reserved key or the existing record that won its unique-key race."""
+
+    record: IdempotencyRecord
+    is_new: bool
+
+
 def _balance_from_row(row: Row) -> AccountBalance:
     return AccountBalance(
         account_id=cast(uuid.UUID, row["account_id"]),
@@ -335,27 +343,21 @@ class TransactionRepository:
     def create(
         connection: psycopg.Connection,
         transaction: Transaction,
-        *,
-        client_id: str | None = None,
-        idempotency_key: str | None = None,
     ) -> uuid.UUID:
-        """Insert a transaction header; insert its entries before the enclosing commit."""
+        """Insert a transaction header; key state lives in idempotency_keys."""
         metadata = dict(transaction.metadata or {})
         with connection.cursor() as cursor:
             cursor.execute(
                 """
                 INSERT INTO transactions (
-                    id, type, client_id, idempotency_key, reverses_transaction_id,
-                    description, metadata
+                    id, type, reverses_transaction_id, description, metadata
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s)
                 RETURNING id
                 """,
                 (
                     transaction.id,
                     transaction.type.value,
-                    client_id,
-                    idempotency_key,
                     transaction.reverses_transaction_id,
                     transaction.description,
                     Jsonb(metadata),
@@ -396,11 +398,42 @@ class TransactionRepository:
 
 
 class IdempotencyKeyRepository:
-    """Basic persistence operations for idempotency-key records.
+    """Persistence operations for atomic idempotency claims, responses, and cleanup."""
 
-    This repository only stores and retrieves records. Request replay policy and concurrent
-    duplicate handling belong to the later idempotency roadmap step.
-    """
+    @staticmethod
+    def claim(
+        connection: psycopg.Connection,
+        *,
+        client_id: str,
+        key: str,
+        request_hash: str,
+        retention_seconds: int,
+    ) -> IdempotencyClaim:
+        """Atomically insert a key or reclaim it only after its retention window expires."""
+        with connection.cursor(row_factory=dict_row) as cursor:
+            cursor.execute(
+                """
+                INSERT INTO idempotency_keys (client_id, key, request_hash)
+                VALUES (%s, %s, %s)
+                ON CONFLICT (client_id, key) DO UPDATE
+                SET request_hash = EXCLUDED.request_hash,
+                    response_status = NULL,
+                    response_body = NULL,
+                    created_at = now()
+                WHERE idempotency_keys.created_at
+                    < now() - (%s * INTERVAL '1 second')
+                RETURNING client_id, key, request_hash, response_status, response_body, created_at
+                """,
+                (client_id, key, request_hash, retention_seconds),
+            )
+            row = _row(cursor)
+        if row is not None:
+            return IdempotencyClaim(record=_idempotency_from_row(row), is_new=True)
+
+        existing = IdempotencyKeyRepository.get(connection, client_id=client_id, key=key)
+        if existing is None:
+            raise psycopg.DatabaseError("The idempotency key disappeared during claim.")
+        return IdempotencyClaim(record=existing, is_new=False)
 
     @staticmethod
     def create(
@@ -464,6 +497,31 @@ class IdempotencyKeyRepository:
             )
             row = _row(cursor)
         return None if row is None else _idempotency_from_row(row)
+
+    @staticmethod
+    def delete_expired(
+        connection: psycopg.Connection, *, retention_seconds: int, batch_size: int
+    ) -> int:
+        """Delete one bounded batch of expired keys without waiting on active claimers."""
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                WITH expired AS (
+                    SELECT id
+                    FROM idempotency_keys
+                    WHERE created_at < now() - (%s * INTERVAL '1 second')
+                    ORDER BY created_at, id
+                    FOR UPDATE SKIP LOCKED
+                    LIMIT %s
+                )
+                DELETE FROM idempotency_keys AS keys
+                USING expired
+                WHERE keys.id = expired.id
+                RETURNING keys.id
+                """,
+                (retention_seconds, batch_size),
+            )
+            return len(cursor.fetchall())
 
 
 def _idempotency_from_row(row: Row) -> IdempotencyRecord:

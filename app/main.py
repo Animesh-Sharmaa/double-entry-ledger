@@ -20,6 +20,7 @@ from app.services.accounts import (
     AccountDataError,
     AccountNotFoundError,
 )
+from app.services.idempotency import IdempotencyConflictError, IncompleteIdempotencyRecordError
 from app.services.ledger import (
     InvalidEntryCursorError,
     LedgerIntegrityError,
@@ -114,6 +115,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return JSONResponse(
             status_code=500,
             content={"detail": "Transfer could not satisfy ledger integrity constraints."},
+        )
+
+    @application.exception_handler(IdempotencyConflictError)
+    async def idempotency_conflict_handler(
+        _request: Request, exc: IdempotencyConflictError
+    ) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+    @application.exception_handler(IncompleteIdempotencyRecordError)
+    async def idempotency_record_error_handler(
+        _request: Request, _exc: IncompleteIdempotencyRecordError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "The stored idempotency response is unavailable."},
         )
 
     @application.exception_handler(TransactionNotFoundError)

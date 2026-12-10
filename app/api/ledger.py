@@ -4,12 +4,14 @@ from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, StringConstraints
 
 from app.db.transaction import DatabaseUnavailableError
 from app.domain.entities import Entry, Transaction, TransactionType
 from app.domain.money import BIGINT_MAX
+from app.services.idempotency import IdempotencyContext, StoredHttpResponse, hash_request
 from app.services.ledger import (
     EntryPage,
     LedgerMovementService,
@@ -21,6 +23,15 @@ router = APIRouter(tags=["ledger"])
 
 MovementAmount = Annotated[int, Field(strict=True, gt=0, le=BIGINT_MAX)]
 MovementDescription = Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)]
+IdempotencyKeyHeader = Annotated[
+    str,
+    Header(
+        alias="Idempotency-Key",
+        min_length=1,
+        max_length=255,
+        pattern=r"^[A-Za-z0-9._:-]+$",
+    ),
+]
 
 
 class MovementCreateRequest(BaseModel):
@@ -121,6 +132,15 @@ def _movement_response(result: MovementResult) -> MovementResponse:
     )
 
 
+def _movement_response_body(result: MovementResult) -> dict[str, object]:
+    """Serialize the API response while the financial transaction is still open."""
+    return _movement_response(result).model_dump(mode="json")
+
+
+def _stored_response(response: StoredHttpResponse) -> JSONResponse:
+    return JSONResponse(status_code=response.status_code, content=dict(response.body))
+
+
 def _transaction_response(transaction: Transaction) -> TransactionResponse:
     if transaction.created_at is None:
         raise RuntimeError("The persisted transaction response is incomplete.")
@@ -136,27 +156,43 @@ def _transaction_response(transaction: Transaction) -> TransactionResponse:
 @router.post("/deposits", response_model=MovementResponse, status_code=status.HTTP_201_CREATED)
 def create_deposit(
     payload: MovementCreateRequest,
+    idempotency_key: IdempotencyKeyHeader,
     service: Annotated[LedgerMovementService, Depends(get_movement_service)],
-) -> MovementResponse:
-    result = service.deposit(
+) -> JSONResponse:
+    result = service.deposit_idempotent(
         account_id=payload.account_id,
         amount_minor=payload.amount_minor,
         description=payload.description,
+        idempotency=IdempotencyContext(
+            key=idempotency_key,
+            request_hash=hash_request(
+                "deposit", payload.model_dump(mode="json", exclude_none=True)
+            ),
+            response_factory=_movement_response_body,
+        ),
     )
-    return _movement_response(result)
+    return _stored_response(result)
 
 
 @router.post("/withdrawals", response_model=MovementResponse, status_code=status.HTTP_201_CREATED)
 def create_withdrawal(
     payload: MovementCreateRequest,
+    idempotency_key: IdempotencyKeyHeader,
     service: Annotated[LedgerMovementService, Depends(get_movement_service)],
-) -> MovementResponse:
-    result = service.withdraw(
+) -> JSONResponse:
+    result = service.withdraw_idempotent(
         account_id=payload.account_id,
         amount_minor=payload.amount_minor,
         description=payload.description,
+        idempotency=IdempotencyContext(
+            key=idempotency_key,
+            request_hash=hash_request(
+                "withdrawal", payload.model_dump(mode="json", exclude_none=True)
+            ),
+            response_factory=_movement_response_body,
+        ),
     )
-    return _movement_response(result)
+    return _stored_response(result)
 
 
 @router.get("/transactions/{transaction_id}", response_model=TransactionResponse)

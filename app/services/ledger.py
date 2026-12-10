@@ -22,6 +22,12 @@ from app.domain.entities import Account, Entry, Transaction, TransactionType
 from app.domain.exceptions import CurrencyMismatchError, InvalidAccountStateError
 from app.domain.money import Money
 from app.services.accounts import AccountConsistencyError, AccountNotFoundError
+from app.services.idempotency import (
+    IdempotencyContext,
+    StoredHttpResponse,
+    claim_idempotency_response,
+    store_idempotency_response,
+)
 
 
 class UnsupportedSystemCurrencyError(ValueError):
@@ -107,22 +113,66 @@ class LedgerMovementService:
     def deposit(
         self, *, account_id: uuid.UUID, amount_minor: int, description: str | None = None
     ) -> MovementResult:
-        return self._post(
+        result = self._post(
             account_id=account_id,
             amount_minor=amount_minor,
             transaction_type=TransactionType.DEPOSIT,
             description=description,
         )
+        if isinstance(result, StoredHttpResponse):
+            raise RuntimeError("A non-idempotent deposit returned a stored response.")
+        return result
 
     def withdraw(
         self, *, account_id: uuid.UUID, amount_minor: int, description: str | None = None
     ) -> MovementResult:
-        return self._post(
+        result = self._post(
             account_id=account_id,
             amount_minor=amount_minor,
             transaction_type=TransactionType.WITHDRAWAL,
             description=description,
         )
+        if isinstance(result, StoredHttpResponse):
+            raise RuntimeError("A non-idempotent withdrawal returned a stored response.")
+        return result
+
+    def deposit_idempotent(
+        self,
+        *,
+        account_id: uuid.UUID,
+        amount_minor: int,
+        description: str | None,
+        idempotency: IdempotencyContext[MovementResult],
+    ) -> StoredHttpResponse:
+        result = self._post(
+            account_id=account_id,
+            amount_minor=amount_minor,
+            transaction_type=TransactionType.DEPOSIT,
+            description=description,
+            idempotency=idempotency,
+        )
+        if not isinstance(result, StoredHttpResponse):
+            raise RuntimeError("An idempotent deposit did not return its stored response.")
+        return result
+
+    def withdraw_idempotent(
+        self,
+        *,
+        account_id: uuid.UUID,
+        amount_minor: int,
+        description: str | None,
+        idempotency: IdempotencyContext[MovementResult],
+    ) -> StoredHttpResponse:
+        result = self._post(
+            account_id=account_id,
+            amount_minor=amount_minor,
+            transaction_type=TransactionType.WITHDRAWAL,
+            description=description,
+            idempotency=idempotency,
+        )
+        if not isinstance(result, StoredHttpResponse):
+            raise RuntimeError("An idempotent withdrawal did not return its stored response.")
+        return result
 
     def _post(
         self,
@@ -131,9 +181,15 @@ class LedgerMovementService:
         amount_minor: int,
         transaction_type: TransactionType,
         description: str | None,
-    ) -> MovementResult:
+        idempotency: IdempotencyContext[MovementResult] | None = None,
+    ) -> MovementResult | StoredHttpResponse:
         try:
             with transaction_scope(self._pool) as connection:
+                if idempotency is not None:
+                    replay = claim_idempotency_response(connection, idempotency)
+                    if replay is not None:
+                        return replay
+
                 account = AccountRepository.get_by_id(connection, account_id)
                 if account is None:
                     raise AccountNotFoundError(f"Account {account_id} does not exist.")
@@ -197,6 +253,10 @@ class LedgerMovementService:
                 persisted = TransactionRepository.get_by_id(connection, transaction_id)
                 if persisted is None:
                     raise LedgerIntegrityError("The posted transaction could not be reloaded.")
+                result = MovementResult(transaction=persisted, account_id=account_id, amount=amount)
+                if idempotency is not None:
+                    response_body = idempotency.response_factory(result)
+                    return store_idempotency_response(connection, idempotency, response_body)
         except psycopg.errors.CheckViolation as exc:
             raise LedgerIntegrityError(
                 "The movement violates a ledger database constraint."
@@ -207,7 +267,7 @@ class LedgerMovementService:
             ) from exc
         except DatabaseUnavailableError:
             raise
-        return MovementResult(transaction=persisted, account_id=account_id, amount=amount)
+        return result
 
     @staticmethod
     def _update_balance(
