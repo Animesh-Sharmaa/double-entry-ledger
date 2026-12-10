@@ -3,11 +3,21 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 
+from app.api.accounts import router as accounts_router
 from app.api.health import router as health_router
 from app.config import Settings, get_settings
 from app.db.pool import close_pool, create_pool
+from app.db.transaction import DatabaseUnavailableError
+from app.domain.exceptions import DomainError
+from app.services.accounts import (
+    AccountConflictError,
+    AccountConsistencyError,
+    AccountDataError,
+    AccountNotFoundError,
+)
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -32,7 +42,44 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         version="0.1.0",
         lifespan=lifespan,
     )
+    application.include_router(accounts_router)
     application.include_router(health_router)
+
+    @application.exception_handler(AccountNotFoundError)
+    async def account_not_found_handler(
+        _request: Request, exc: AccountNotFoundError
+    ) -> JSONResponse:
+        return JSONResponse(status_code=404, content={"detail": str(exc)})
+
+    @application.exception_handler(AccountConflictError)
+    async def account_conflict_handler(
+        _request: Request, exc: AccountConflictError
+    ) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+    @application.exception_handler(AccountDataError)
+    async def account_data_error_handler(_request: Request, exc: AccountDataError) -> JSONResponse:
+        return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+    @application.exception_handler(DomainError)
+    async def domain_error_handler(_request: Request, exc: DomainError) -> JSONResponse:
+        return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+    @application.exception_handler(DatabaseUnavailableError)
+    async def database_unavailable_handler(
+        _request: Request, _exc: DatabaseUnavailableError
+    ) -> JSONResponse:
+        return JSONResponse(status_code=503, content={"detail": "Database is unavailable."})
+
+    @application.exception_handler(AccountConsistencyError)
+    async def account_consistency_handler(
+        _request: Request, _exc: AccountConsistencyError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "Account storage is in an inconsistent state."},
+        )
+
     return application
 
 

@@ -4,7 +4,7 @@
 
 A double-entry ledger backend service designed so that money is never created or lost, even under concurrent requests, retries, and failures.
 
-> **Current Status:** Step 19 (Persistence Layer) — Psycopg connection pooling, transaction scopes, parameterized repositories, and ordered balance-row locking are implemented. PostgreSQL integration tests require a reachable database with migrations applied.
+> **Current Status:** Step 20 (Accounts Module) — Account creation, account lookup, and stored-balance lookup are implemented through the API, service, and persistence layers. Account and balance-row creation commit atomically.
 
 ## Technology Stack
 
@@ -47,6 +47,26 @@ A double-entry ledger backend service designed so that money is never created or
 Application SQL lives in `app/db/`. Repositories accept an existing Psycopg connection so a service can coordinate multiple reads and writes inside one `transaction_scope`. Successful scopes commit; exceptions roll back and are re-raised. The account-balance repository locks requested rows in account UUID order, so callers using the same rows in opposite directions acquire locks consistently.
 
 The persistence layer covers accounts, balance snapshots, transactions, entries, and idempotency-key records. It does not implement transfer orchestration or idempotency replay policy.
+
+## Accounts API
+
+After applying migrations, the API supports:
+
+- `POST /accounts` — create an active customer account and initialize its stored balance to zero.
+- `GET /accounts/{account_id}` — retrieve account details.
+- `GET /accounts/{account_id}/balance` — retrieve its stored balance in integer minor units.
+
+Example request:
+
+```json
+{
+  "name": "Primary wallet",
+  "currency": "USD",
+  "overdraft_limit_minor": 0
+}
+```
+
+Account creation returns `201 Created`. Unknown account IDs return `404`; invalid inputs return `422`; conflicting account IDs return `409`.
 
 ## Prerequisites
 
@@ -98,6 +118,12 @@ Expected response (`200 OK`):
 
 ```json
 {"status":"ok","database":"ok"}
+```
+
+Apply the database schema before using the account endpoints:
+
+```bash
+make migrate
 ```
 
 Stop the services:
