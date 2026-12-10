@@ -96,6 +96,21 @@ def test_pool_connection_and_transaction_commit_rollback(
         _delete_accounts(db_pool, (committed.id,))
 
 
+def test_pool_shutdown_keeps_checked_out_connection_until_it_is_returned() -> None:
+    """Closing the pool does not interrupt a connection currently used by a transaction."""
+    pool = create_pool(Settings())
+    pool.open(wait=True, timeout=5.0)
+    connection_context = pool.connection()
+    connection = connection_context.__enter__()
+    try:
+        connection.execute("SELECT 1")
+        close_pool(pool, timeout=0.0)
+        assert connection.execute("SELECT 1").fetchone() == (1,)
+    finally:
+        connection_context.__exit__(None, None, None)
+    assert pool.closed
+
+
 class _RollbackRepositoryFixture(Exception):
     """Signal the integration test to roll back temporary repository fixtures."""
 

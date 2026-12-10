@@ -27,6 +27,7 @@ class Settings(BaseSettings):
     db_pool_timeout_seconds: float = Field(default=5.0, gt=0.0)
     db_lock_timeout_ms: int = Field(default=2_000, ge=1)
     db_statement_timeout_ms: int = Field(default=10_000, ge=1)
+    app_shutdown_timeout_seconds: float = Field(default=10.0, gt=0.0)
 
 
 @lru_cache(maxsize=1)

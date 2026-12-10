@@ -287,6 +287,8 @@ def test_failure_after_first_balance_update_rolls_back_reversal_and_key(
     failed = _reverse(api_client, original_id, key=key)
 
     assert failed.status_code == 500
+    assert failed.json()["error"]["code"] == "internal_error"
+    assert "simulated failure" not in failed.text
     assert _reversal_count(original_id) == 0
     assert (_balance(source.id), _balance(destination.id)) == balances_before
     with psycopg.connect(Settings().database_url) as connection:

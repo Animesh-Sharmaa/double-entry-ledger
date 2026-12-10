@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, Header, Query, Request, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, StringConstraints
 
@@ -265,12 +265,6 @@ def list_account_entries(
     to_date: datetime | None = None,
     transaction_type: TransactionType | None = None,
 ) -> AccountEntryPageResponse:
-    if from_date is not None and (from_date.tzinfo is None or from_date.utcoffset() is None):
-        raise HTTPException(status_code=422, detail="from_date must include a timezone.")
-    if to_date is not None and (to_date.tzinfo is None or to_date.utcoffset() is None):
-        raise HTTPException(status_code=422, detail="to_date must include a timezone.")
-    if from_date is not None and to_date is not None and from_date >= to_date:
-        raise HTTPException(status_code=422, detail="from_date must be earlier than to_date.")
     page: EntryPage = service.list_account_entries(
         account_id,
         limit=limit,

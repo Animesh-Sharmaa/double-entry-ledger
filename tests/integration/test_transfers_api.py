@@ -281,6 +281,8 @@ def test_intermediate_balance_failure_rolls_back_transaction_entries_and_first_u
         )
 
         assert response.status_code == 500
+        assert response.json()["error"]["code"] == "internal_error"
+        assert "simulated destination balance update failure" not in response.text
         assert _read_balances((source.id, destination.id)) == {
             source.id: 500,
             destination.id: 25,

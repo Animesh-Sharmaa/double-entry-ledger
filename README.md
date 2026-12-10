@@ -4,7 +4,7 @@
 
 A double-entry ledger backend service designed so that money is never created or lost, even under concurrent requests, retries, and failures.
 
-> **Current Status:** Step 26 (Reconciliation) — Read-only checks report ledger and balance inconsistencies.
+> **Current Status:** Step 27 (Error Handling and Resilience) — Consistent safe errors and bounded request draining.
 
 ## Technology Stack
 
@@ -100,6 +100,14 @@ Entry history accepts `limit` from 1 to 100 (default 50), an opaque `cursor`, `f
 ## Concurrency and Database Timeouts
 
 Transfers, deposits, and withdrawals lock all affected `account_balances` rows with `SELECT ... FOR UPDATE` in ascending account UUID order. Each operation validates and updates balances while holding those locks, then commits the transaction header, entries, and balance changes together. PostgreSQL enforces configurable `DB_LOCK_TIMEOUT_MS` (default 2000) and `DB_STATEMENT_TIMEOUT_MS` (default 10000). Lock timeouts, statement timeouts, and detected deadlocks preserve their SQLSTATE in persistence errors and return `503` after rollback.
+
+## Error Handling and Resilience
+
+All API failures use the same JSON envelope: `{"error":{"code":"...","message":"...","details":...}}`. Validation failures return `422` with field locations and validation rule codes; submitted values and Pydantic input/context data are omitted. Domain input and eligibility errors return `422`, missing resources `404`, conflicts `409`, transient database availability and concurrency failures `503`, and unexpected or integrity failures `500`. Codes such as `request_validation_error`, `insufficient_funds`, `database_unavailable`, `database_lock_timeout`, `database_statement_timeout`, `database_deadlock`, and `internal_error` are stable client-facing identifiers. Server-side failures are logged with the error code, exception type and traceback; request bodies and query strings are not logged. Responses never contain database exceptions, SQL, connection strings, or stack traces.
+
+Database operations fail fast. The application does not automatically retry financial writes: a timeout or lost connection can make a commit outcome uncertain, so blind retries could duplicate work. Financial write endpoints require `Idempotency-Key`; callers retrying after a `503` must reuse the same key and identical request. Account creation has no idempotency mechanism, so callers should resolve an uncertain result before resubmitting it. Psycopg connection failures and pool exhaustion map to `503`; lock timeout, statement timeout, and deadlock SQLSTATEs remain distinct error codes. Transaction scopes roll back on failures. No partial ledger transaction, entries, balance update, or incomplete idempotency claim is committed.
+
+During graceful shutdown, middleware refuses new HTTP requests with a structured `503` and waits for accepted requests to finish for up to `APP_SHUTDOWN_TIMEOUT_SECONDS` (default 10 seconds). The application then closes the Psycopg pool within the remaining shutdown budget. Psycopg leaves checked-out connections open until returned; a connection is never forcibly closed while its transaction is using it. If a request exceeds the drain deadline, shutdown proceeds and the pool closes that connection only after it is returned. The ASGI server is responsible for stopping new socket accepts and applying its own graceful-shutdown deadline.
 
 ## Idempotency
 

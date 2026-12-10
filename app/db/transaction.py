@@ -4,7 +4,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 
 import psycopg
-from psycopg_pool import ConnectionPool, PoolTimeout
+from psycopg_pool import ConnectionPool, PoolClosed, PoolTimeout
 
 
 class DatabaseUnavailableError(RuntimeError):
@@ -46,6 +46,8 @@ def transaction_scope(
             yield connection
     except PoolTimeout as exc:
         raise DatabaseUnavailableError("Timed out waiting for a database connection.") from exc
+    except PoolClosed as exc:
+        raise DatabaseUnavailableError("The database connection pool is closed.") from exc
     except psycopg.Error as exc:
         sqlstate = exc.sqlstate
         if sqlstate == "55P03":

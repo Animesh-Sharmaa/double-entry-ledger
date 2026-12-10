@@ -7,7 +7,7 @@ from typing import cast
 import psycopg
 import pytest
 from app.db.transaction import DatabaseUnavailableError, transaction_scope
-from psycopg_pool import ConnectionPool, PoolTimeout
+from psycopg_pool import ConnectionPool, PoolClosed, PoolTimeout
 
 
 class _FakeTransaction:
@@ -39,6 +39,7 @@ class _FakePool:
         self.connection_value = _FakeConnection()
         self.returned = False
         self.fail_to_acquire = False
+        self.fail_with_closed_pool = False
         self.fail_with_operational_error = False
 
     @contextmanager
@@ -46,6 +47,8 @@ class _FakePool:
         del timeout
         if self.fail_to_acquire:
             raise PoolTimeout("pool exhausted")
+        if self.fail_with_closed_pool:
+            raise PoolClosed("pool closed")
         if self.fail_with_operational_error:
             raise psycopg.OperationalError("connection lost")
         try:
@@ -102,3 +105,32 @@ def test_transaction_scope_maps_connection_failure() -> None:
         pytest.fail("No connection should be yielded")
 
     assert isinstance(error.value.__cause__, psycopg.OperationalError)
+
+
+def test_transaction_scope_maps_closed_pool() -> None:
+    pool = _FakePool()
+    pool.fail_with_closed_pool = True
+
+    with (
+        pytest.raises(DatabaseUnavailableError) as error,
+        transaction_scope(cast(ConnectionPool[psycopg.Connection], pool)),
+    ):
+        pytest.fail("A closed pool must not yield a connection")
+
+    assert isinstance(error.value.__cause__, PoolClosed)
+
+
+def test_connection_loss_during_transaction_rolls_back_and_maps_to_unavailable() -> None:
+    pool = _FakePool()
+
+    with (
+        pytest.raises(DatabaseUnavailableError) as error,
+        transaction_scope(cast(ConnectionPool[psycopg.Connection], pool)),
+    ):
+        raise psycopg.OperationalError("connection dropped")
+
+    assert isinstance(error.value.__cause__, psycopg.OperationalError)
+    assert isinstance(
+        pool.connection_value.transaction_context.exit_exception, psycopg.OperationalError
+    )
+    assert pool.returned

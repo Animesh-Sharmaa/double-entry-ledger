@@ -144,6 +144,8 @@ def test_failed_withdrawal_and_mid_write_error_are_atomic(
         headers=_idempotency_headers(),
     )
     assert failed.status_code == 500
+    assert failed.json()["error"]["code"] == "internal_error"
+    assert "simulated system balance update failure" not in failed.text
     assert _balance(account.id) == before
     with psycopg.connect(Settings().database_url) as connection:
         after_row = connection.execute("SELECT COUNT(*) FROM transactions").fetchone()
@@ -280,7 +282,10 @@ def test_entry_history_validates_cursor_limit_dates_and_account(api_client: Test
         params={"from_date": "2026-12-10T12:00:00Z", "to_date": "2026-12-10T11:00:00Z"},
     )
     assert bad_cursor.status_code == 422
+    assert bad_cursor.json()["error"]["code"] == "invalid_cursor"
     assert bad_limit.status_code == 422
+    assert bad_limit.json()["error"]["code"] == "request_validation_error"
     assert missing.status_code == 404
     assert bad_dates.status_code == 422
+    assert bad_dates.json()["error"]["code"] == "invalid_entry_filter"
     _delete_unused_account(account.id)

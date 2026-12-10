@@ -26,9 +26,9 @@ def create_pool(settings: Settings) -> ConnectionPool[psycopg.Connection]:
     )
 
 
-def close_pool(pool: ConnectionPool[psycopg.Connection]) -> None:
+def close_pool(pool: ConnectionPool[psycopg.Connection], *, timeout: float = 5.0) -> None:
     """Close the pool and wait for its worker threads to finish."""
-    pool.close(timeout=5.0)
+    pool.close(timeout=timeout)
 
 
 def check_db_connection(pool: ConnectionPool[psycopg.Connection]) -> bool:

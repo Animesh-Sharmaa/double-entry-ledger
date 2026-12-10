@@ -213,14 +213,16 @@ def test_financial_failure_rolls_back_key_response_and_ledger_then_allows_retry(
         connection: psycopg.Connection, account_id: uuid.UUID, balance_minor: int
     ) -> AccountBalance | None:
         if account_id == source.id:
-            raise RuntimeError("simulated failure after ledger writes")
+            raise psycopg.OperationalError("simulated connection loss after ledger writes")
         return original_update(connection, account_id, balance_minor)
 
     monkeypatch.setattr(
         AccountBalanceRepository, "update_balance", staticmethod(fail_source_update)
     )
     failed = _post(api_client, "transfer", payload, key)
-    assert failed.status_code == 500
+    assert failed.status_code == 503
+    assert failed.json()["error"]["code"] == "database_unavailable"
+    assert "simulated connection loss" not in failed.text
     assert _idempotency_record(key) is None
     assert _transactions_and_entries(source.id) == source_activity
     assert _balance(source.id) == 100

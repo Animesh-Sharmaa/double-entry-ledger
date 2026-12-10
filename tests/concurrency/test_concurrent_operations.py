@@ -315,6 +315,7 @@ def test_lock_timeout_rolls_back_and_maps_to_service_unavailable() -> None:
                 headers={"Idempotency-Key": str(uuid.uuid4())},
             )
             assert response.status_code == 503
+            assert response.json()["error"]["code"] == "database_lock_timeout"
             assert response.headers["retry-after"] == "1"
 
     verify_pool = create_pool(settings)

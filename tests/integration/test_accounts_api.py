@@ -71,9 +71,12 @@ def test_account_and_balance_endpoints_return_404_for_unknown_id(
     balance = api_client.get(f"/accounts/{missing_id}/balance")
 
     assert account.status_code == 404
-    assert account.json()["detail"] == f"Account {missing_id} does not exist."
+    assert account.json()["error"] == {
+        "code": "account_not_found",
+        "message": "Account was not found.",
+    }
     assert balance.status_code == 404
-    assert balance.json()["detail"] == f"Account {missing_id} does not exist."
+    assert balance.json()["error"] == account.json()["error"]
 
 
 @pytest.mark.parametrize(
@@ -108,7 +111,12 @@ def test_duplicate_account_id_is_mapped_to_conflict(
 
         assert first.status_code == 201
         assert second.status_code == 409
-        assert second.json() == {"detail": "An account with conflicting data already exists."}
+        assert second.json() == {
+            "error": {
+                "code": "account_conflict",
+                "message": "Account conflicts with existing data.",
+            }
+        }
     finally:
         _delete_account(account_id)
 
@@ -134,6 +142,8 @@ def test_balance_insert_failure_rolls_back_account_insert(
     response = api_client.post("/accounts", json={"name": "Rollback test", "currency": "USD"})
 
     assert response.status_code == 500
+    assert response.json()["error"]["code"] == "internal_error"
+    assert "simulated balance insert failure" not in response.text
     with psycopg.connect(Settings().database_url) as connection:
         row = connection.execute(
             """

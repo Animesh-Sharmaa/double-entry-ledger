@@ -46,6 +46,10 @@ class InvalidEntryCursorError(ValueError):
     """Raised when an entry-history cursor is malformed or invalid."""
 
 
+class InvalidEntryFilterError(ValueError):
+    """Raised when account entry-history date filters are invalid."""
+
+
 @dataclass(frozen=True, slots=True)
 class MovementResult:
     """Committed deposit or withdrawal and its customer-facing account details."""
@@ -307,11 +311,11 @@ class LedgerReadService:
         transaction_type: TransactionType | None = None,
     ) -> EntryPage:
         if from_date is not None and from_date.tzinfo is None:
-            raise ValueError("from_date must include a timezone.")
+            raise InvalidEntryFilterError("from_date must include a timezone.")
         if to_date is not None and to_date.tzinfo is None:
-            raise ValueError("to_date must include a timezone.")
+            raise InvalidEntryFilterError("to_date must include a timezone.")
         if from_date is not None and to_date is not None and from_date >= to_date:
-            raise ValueError("from_date must be earlier than to_date.")
+            raise InvalidEntryFilterError("from_date must be earlier than to_date.")
         position = decode_entry_cursor(cursor) if cursor is not None else None
         with transaction_scope(self._pool) as connection:
             if AccountRepository.get_by_id(connection, account_id) is None:
