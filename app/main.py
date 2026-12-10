@@ -27,6 +27,11 @@ from app.services.ledger import (
     TransactionNotFoundError,
     UnsupportedSystemCurrencyError,
 )
+from app.services.reversals import (
+    ReversalIntegrityError,
+    ReversalNotFoundError,
+    TransactionAlreadyReversedError,
+)
 from app.services.transfers import TransferConflictError, TransferIntegrityError
 
 
@@ -155,6 +160,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         _request: Request, _exc: LedgerIntegrityError
     ) -> JSONResponse:
         return JSONResponse(status_code=500, content={"detail": "Ledger integrity check failed."})
+
+    @application.exception_handler(ReversalNotFoundError)
+    async def reversal_not_found_handler(
+        _request: Request, exc: ReversalNotFoundError
+    ) -> JSONResponse:
+        return JSONResponse(status_code=404, content={"detail": str(exc)})
+
+    @application.exception_handler(TransactionAlreadyReversedError)
+    async def transaction_already_reversed_handler(
+        _request: Request, exc: TransactionAlreadyReversedError
+    ) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+    @application.exception_handler(ReversalIntegrityError)
+    async def reversal_integrity_handler(
+        _request: Request, _exc: ReversalIntegrityError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "The reversal could not satisfy ledger integrity constraints."},
+        )
 
     return application
 

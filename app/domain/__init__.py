@@ -21,6 +21,7 @@ from app.domain.exceptions import (
 )
 from app.domain.money import BIGINT_MAX, BIGINT_MIN, Money, validate_currency
 from app.domain.validation import (
+    build_reversal_transaction,
     validate_accounts_for_movement,
     validate_reversal_target,
     validate_transfer,
@@ -45,6 +46,7 @@ __all__ = [
     "TransactionId",
     "TransactionType",
     "ValidationError",
+    "build_reversal_transaction",
     "validate_accounts_for_movement",
     "validate_currency",
     "validate_reversal_target",

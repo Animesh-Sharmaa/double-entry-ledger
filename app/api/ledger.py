@@ -18,6 +18,7 @@ from app.services.ledger import (
     LedgerReadService,
     MovementResult,
 )
+from app.services.reversals import ReversalService
 
 router = APIRouter(tags=["ledger"])
 
@@ -39,6 +40,12 @@ class MovementCreateRequest(BaseModel):
 
     account_id: UUID
     amount_minor: MovementAmount
+    description: MovementDescription | None = None
+
+
+class ReversalCreateRequest(BaseModel):
+    """Optional description for a full reversal of a posted transaction."""
+
     description: MovementDescription | None = None
 
 
@@ -71,6 +78,7 @@ class TransactionResponse(BaseModel):
 
     id: UUID
     type: TransactionType
+    reverses_transaction_id: UUID | None
     description: str | None
     created_at: datetime
     entries: tuple[LedgerEntryResponse, ...]
@@ -101,6 +109,13 @@ def get_read_service(request: Request) -> LedgerReadService:
     if pool is None:
         raise DatabaseUnavailableError("The database connection pool is not available.")
     return LedgerReadService(pool)
+
+
+def get_reversal_service(request: Request) -> ReversalService:
+    pool = getattr(request.app.state, "db_pool", None)
+    if pool is None:
+        raise DatabaseUnavailableError("The database connection pool is not available.")
+    return ReversalService(pool)
 
 
 def _entry_response(entry: Entry) -> LedgerEntryResponse:
@@ -147,10 +162,16 @@ def _transaction_response(transaction: Transaction) -> TransactionResponse:
     return TransactionResponse(
         id=transaction.id,
         type=transaction.type,
+        reverses_transaction_id=transaction.reverses_transaction_id,
         description=transaction.description,
         created_at=transaction.created_at,
         entries=tuple(_entry_response(entry) for entry in transaction.entries),
     )
+
+
+def _transaction_response_body(transaction: Transaction) -> dict[str, object]:
+    """Serialize a transaction for replay storage before its transaction commits."""
+    return _transaction_response(transaction).model_dump(mode="json")
 
 
 @router.post("/deposits", response_model=MovementResponse, status_code=status.HTTP_201_CREATED)
@@ -201,6 +222,37 @@ def get_transaction(
     service: Annotated[LedgerReadService, Depends(get_read_service)],
 ) -> TransactionResponse:
     return _transaction_response(service.get_transaction(transaction_id))
+
+
+@router.post(
+    "/transactions/{transaction_id}/reverse",
+    response_model=TransactionResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def reverse_transaction(
+    transaction_id: UUID,
+    idempotency_key: IdempotencyKeyHeader,
+    service: Annotated[ReversalService, Depends(get_reversal_service)],
+    payload: ReversalCreateRequest | None = None,
+) -> JSONResponse:
+    """Create one full reversal, replaying its saved response for duplicate keys."""
+    description = None if payload is None else payload.description
+    response = service.reverse_idempotent(
+        transaction_id=transaction_id,
+        description=description,
+        idempotency=IdempotencyContext(
+            key=idempotency_key,
+            request_hash=hash_request(
+                "reverse",
+                {
+                    "transaction_id": str(transaction_id),
+                    "description": description,
+                },
+            ),
+            response_factory=_transaction_response_body,
+        ),
+    )
+    return _stored_response(response)
 
 
 @router.get("/accounts/{account_id}/entries", response_model=AccountEntryPageResponse)

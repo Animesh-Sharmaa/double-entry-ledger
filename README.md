@@ -4,7 +4,7 @@
 
 A double-entry ledger backend service designed so that money is never created or lost, even under concurrent requests, retries, and failures.
 
-> **Current Status:** Step 24 (Idempotency) — Transfer, deposit, and withdrawal requests replay the original result for repeated keys.
+> **Current Status:** Step 25 (Reversals) — Posted transactions can be corrected with one immutable, full reversal.
 
 ## Technology Stack
 
@@ -89,6 +89,7 @@ Successful transfers return `201 Created`. Unknown accounts return `404`; invali
 
 - `POST /deposits` credits an active account and posts the matching debit to the existing `cash-in/out` system account.
 - `POST /withdrawals` debits an active account within its overdraft limit and posts the matching credit to `cash-in/out`.
+- `POST /transactions/{transaction_id}/reverse` creates a full reversal with opposite entries and an immutable link to the original transaction.
 - `GET /transactions/{transaction_id}` returns the transaction and its ledger entries.
 - `GET /accounts/{account_id}/entries` returns account history in descending `(created_at, id)` order with keyset pagination.
 
@@ -102,11 +103,19 @@ Transfers, deposits, and withdrawals lock all affected `account_balances` rows w
 
 ## Idempotency
 
-`POST /transfers`, `POST /deposits`, and `POST /withdrawals` require an `Idempotency-Key` header containing 1–255 ASCII letters, digits, dots, underscores, colons, or hyphens. Without authentication or client identities, keys share one service-wide scope. The key, SHA-256 request hash, HTTP status, and JSON response body live in `idempotency_keys`; this dedicated table is authoritative. The older nullable key columns on `transactions` remain for compatibility and are no longer read or written by application code.
+`POST /transfers`, `POST /deposits`, `POST /withdrawals`, and `POST /transactions/{transaction_id}/reverse` require an `Idempotency-Key` header containing 1–255 ASCII letters, digits, dots, underscores, colons, or hyphens. Without authentication or client identities, keys share one service-wide scope. The key, SHA-256 request hash, HTTP status, and JSON response body live in `idempotency_keys`; this dedicated table is authoritative. The older nullable key columns on `transactions` remain for compatibility and are no longer read or written by application code.
 
 The hash uses the validated operation name and Pydantic-normalized business fields serialized as compact JSON with sorted keys and null fields omitted. Equivalent validated payloads therefore hash the same regardless of input JSON key order. A live key with a different hash returns `409`. Key claims, financial writes, and the completed replay response commit in the same transaction. PostgreSQL uniqueness serializes simultaneous requests using a key; no separately committed in-progress marker exists.
 
 Keys are retained for 24 hours from the latest successful claim. After that window, the same key is treated as new and may execute the financial operation again. Schedule `python -m app.maintenance` at least daily to remove expired key/response records in bounded batches; cleanup skips locked rows and never deletes financial transactions or entries. The Alembic retention migration adds a creation-time index, permits the cleanup role to delete only idempotency records, and checks at commit that newly claimed keys have a complete response. It does not remove existing financial data.
+
+## Reversals
+
+`POST /transactions/{transaction_id}/reverse` requires the same `Idempotency-Key` header as other financial write endpoints and accepts an optional `description`. It reverses deposits, withdrawals, and transfers by inserting a new `reversal` transaction linked through `reverses_transaction_id`, with the exact opposite amount for every original entry. The original transaction and entries remain immutable. Reversals cannot themselves be reversed. A missing transaction returns `404`; an already reversed transaction returns `409`.
+
+The original transaction row is locked while reversal eligibility is checked. The service then locks all affected balance rows in ascending account UUID order before inserting reversal entries and updating balances in one database transaction. The existing partial unique index on `transactions.reverses_transaction_id` is the database-level at-most-once guard; no migration is required. Reversal requests use the existing idempotency store, so the same key and request replay the original reversal response.
+
+Reversals follow normal account rules: every affected account must be active, and each debit must remain within that account's configured overdraft limit. If spent counterparty funds would make a reversal exceed the limit, the complete reversal is rejected with `422`; the service does not grant extra overdraft or post partial reversal entries.
 
 ## Prerequisites
 

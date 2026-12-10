@@ -1,6 +1,8 @@
 """Pure domain validation rules for money movements."""
 
-from app.domain.entities import Account, Transaction, TransactionType
+import uuid
+
+from app.domain.entities import Account, Entry, Transaction, TransactionType
 from app.domain.exceptions import (
     CurrencyMismatchError,
     InvalidDomainOperationError,
@@ -48,3 +50,24 @@ def validate_reversal_target(original: Transaction) -> None:
     """Validate that an existing transaction is eligible to be reversed."""
     if original.type is TransactionType.REVERSAL:
         raise InvalidDomainOperationError("A reversal transaction cannot be reversed.")
+
+
+def build_reversal_transaction(
+    original: Transaction, *, reversal_id: uuid.UUID, description: str | None = None
+) -> Transaction:
+    """Create a new immutable transaction with the opposite entries of the original."""
+    validate_reversal_target(original)
+    return Transaction(
+        id=reversal_id,
+        type=TransactionType.REVERSAL,
+        reverses_transaction_id=original.id,
+        description=description,
+        entries=tuple(
+            Entry(
+                transaction_id=reversal_id,
+                account_id=entry.account_id,
+                amount=-entry.amount,
+            )
+            for entry in original.entries
+        ),
+    )

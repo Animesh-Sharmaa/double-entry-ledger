@@ -19,6 +19,7 @@ from app.domain import (
     Transaction,
     TransactionType,
     ValidationError,
+    build_reversal_transaction,
     validate_reversal_target,
     validate_transfer,
 )
@@ -249,3 +250,51 @@ def test_validate_reversal_target() -> None:
     )
     with pytest.raises(InvalidDomainOperationError):
         validate_reversal_target(rev)
+
+
+def test_build_reversal_transaction_creates_opposite_balanced_entries() -> None:
+    alice = _make_account(name="Alice")
+    bob = _make_account(name="Bob")
+    original_id = uuid.uuid4()
+    original = Transaction(
+        id=original_id,
+        type=TransactionType.TRANSFER,
+        entries=(
+            Entry(original_id, alice.id, Money(-450, "USD")),
+            Entry(original_id, bob.id, Money(450, "USD")),
+        ),
+    )
+
+    reversal_id = uuid.uuid4()
+    reversal = build_reversal_transaction(
+        original, reversal_id=reversal_id, description="correction"
+    )
+
+    assert reversal.id == reversal_id
+    assert reversal.type is TransactionType.REVERSAL
+    assert reversal.reverses_transaction_id == original.id
+    assert reversal.description == "correction"
+    assert tuple(entry.account_id for entry in reversal.entries) == (alice.id, bob.id)
+    assert tuple(entry.amount for entry in reversal.entries) == (
+        Money(450, "USD"),
+        Money(-450, "USD"),
+    )
+    assert sum(entry.amount.amount_minor for entry in reversal.entries) == 0
+
+
+def test_build_reversal_transaction_rejects_reversals_of_reversals() -> None:
+    account_a = _make_account(name="Alice")
+    account_b = _make_account(name="Bob")
+    original_id = uuid.uuid4()
+    reversal_id = uuid.uuid4()
+    reversal = Transaction(
+        id=reversal_id,
+        type=TransactionType.REVERSAL,
+        reverses_transaction_id=original_id,
+        entries=(
+            Entry(reversal_id, account_a.id, Money(10, "USD")),
+            Entry(reversal_id, account_b.id, Money(-10, "USD")),
+        ),
+    )
+    with pytest.raises(InvalidDomainOperationError):
+        build_reversal_transaction(reversal, reversal_id=uuid.uuid4())

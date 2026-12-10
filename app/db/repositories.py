@@ -369,17 +369,22 @@ class TransactionRepository:
         return cast(uuid.UUID, row[0])
 
     @staticmethod
-    def get_by_id(connection: psycopg.Connection, transaction_id: uuid.UUID) -> Transaction | None:
-        """Fetch a transaction and its immutable entries."""
+    def get_by_id(
+        connection: psycopg.Connection,
+        transaction_id: uuid.UUID,
+        *,
+        for_update: bool = False,
+    ) -> Transaction | None:
+        """Fetch a transaction and its entries, optionally locking its header row."""
         with connection.cursor(row_factory=dict_row) as cursor:
-            cursor.execute(
-                """
+            query = """
                 SELECT id, type, reverses_transaction_id, description, metadata, created_at
                 FROM transactions
                 WHERE id = %s
-                """,
-                (transaction_id,),
-            )
+            """
+            if for_update:
+                query += " FOR UPDATE"
+            cursor.execute(query, (transaction_id,))
             row = _row(cursor)
         if row is None:
             return None
@@ -395,6 +400,23 @@ class TransactionRepository:
             metadata=metadata,
             created_at=cast(datetime, row["created_at"]),
         )
+
+    @staticmethod
+    def has_reversal(connection: psycopg.Connection, transaction_id: uuid.UUID) -> bool:
+        """Return whether a reversal already references the requested transaction."""
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM transactions WHERE reverses_transaction_id = %s
+                )
+                """,
+                (transaction_id,),
+            )
+            row = cursor.fetchone()
+        if row is None:
+            raise psycopg.DatabaseError("Reversal existence query returned no row.")
+        return bool(row[0])
 
 
 class IdempotencyKeyRepository:
