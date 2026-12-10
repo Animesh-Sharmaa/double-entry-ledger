@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 
 from app.api.accounts import router as accounts_router
 from app.api.health import router as health_router
+from app.api.transfers import router as transfers_router
 from app.config import Settings, get_settings
 from app.db.pool import close_pool, create_pool
 from app.db.transaction import DatabaseUnavailableError
@@ -18,6 +19,7 @@ from app.services.accounts import (
     AccountDataError,
     AccountNotFoundError,
 )
+from app.services.transfers import TransferConflictError, TransferIntegrityError
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -43,6 +45,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     application.include_router(accounts_router)
+    application.include_router(transfers_router)
     application.include_router(health_router)
 
     @application.exception_handler(AccountNotFoundError)
@@ -78,6 +81,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return JSONResponse(
             status_code=500,
             content={"detail": "Account storage is in an inconsistent state."},
+        )
+
+    @application.exception_handler(TransferConflictError)
+    async def transfer_conflict_handler(
+        _request: Request, exc: TransferConflictError
+    ) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+    @application.exception_handler(TransferIntegrityError)
+    async def transfer_integrity_handler(
+        _request: Request, _exc: TransferIntegrityError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "Transfer could not satisfy ledger integrity constraints."},
         )
 
     return application

@@ -4,7 +4,7 @@
 
 A double-entry ledger backend service designed so that money is never created or lost, even under concurrent requests, retries, and failures.
 
-> **Current Status:** Step 20 (Accounts Module) — Account creation, account lookup, and stored-balance lookup are implemented through the API, service, and persistence layers. Account and balance-row creation commit atomically.
+> **Current Status:** Step 21 (Core Transfers) — Single-threaded transfers validate both accounts, post balanced ledger entries, update stored balances, and commit atomically.
 
 ## Technology Stack
 
@@ -67,6 +67,23 @@ Example request:
 ```
 
 Account creation returns `201 Created`. Unknown account IDs return `404`; invalid inputs return `422`; conflicting account IDs return `409`.
+
+## Transfers API
+
+`POST /transfers` moves a positive integer amount in minor units between two distinct active accounts of the same currency. The source must remain within its configured overdraft limit. The response includes the transaction ID and both signed ledger entries. A transfer and its balance updates commit together; an error rolls the entire operation back.
+
+Example request:
+
+```json
+{
+  "source_account_id": "7e2fe6b4-e7d5-4c38-a3e0-7f2b66a0fd52",
+  "destination_account_id": "b35ea1a7-65cc-4c07-adfb-2c736bfb3a51",
+  "amount_minor": 1250,
+  "description": "Invoice 42"
+}
+```
+
+Successful transfers return `201 Created`. Unknown accounts return `404`; invalid transfers, including insufficient funds, return `422`.
 
 ## Prerequisites
 
