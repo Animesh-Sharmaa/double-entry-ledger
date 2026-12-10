@@ -6,10 +6,12 @@ from collections.abc import Iterator
 import psycopg
 import pytest
 from app.config import Settings
-from app.db.repositories import AccountBalance, AccountBalanceRepository, AccountRepository
+from app.db.repositories import AccountBalance, AccountBalanceRepository
 from app.domain.entities import Account, AccountStatus
 from app.main import create_app
 from fastapi.testclient import TestClient
+
+from tests.financial_fixtures import create_financial_test_account
 
 
 @pytest.fixture()
@@ -25,23 +27,13 @@ def _create_account(
     overdraft_limit_minor: int = 0,
     status: AccountStatus = AccountStatus.ACTIVE,
 ) -> Account:
-    account = Account(
-        id=uuid.uuid4(),
-        name=f"step22-{uuid.uuid4()}",
+    return create_financial_test_account(
+        name_prefix="step22",
         currency=currency,
+        balance_minor=balance_minor,
         overdraft_limit_minor=overdraft_limit_minor,
         status=status,
     )
-    with psycopg.connect(Settings().database_url) as connection:
-        AccountRepository.create(connection, account)
-        balance = AccountBalanceRepository.create_for_account(connection, account.id)
-        assert balance is not None
-        if balance_minor:
-            assert (
-                AccountBalanceRepository.update_balance(connection, account.id, balance_minor)
-                is not None
-            )
-    return account
 
 
 def _balance(account_id: uuid.UUID) -> int:
@@ -59,8 +51,22 @@ def _idempotency_headers() -> dict[str, str]:
 
 def _delete_unused_account(account_id: uuid.UUID) -> None:
     with psycopg.connect(Settings().database_url) as connection:
-        connection.execute("DELETE FROM account_balances WHERE account_id = %s", (account_id,))
-        connection.execute("DELETE FROM accounts WHERE id = %s", (account_id,))
+        connection.execute(
+            """
+            DELETE FROM account_balances AS b
+            WHERE b.account_id = %s
+              AND NOT EXISTS (SELECT 1 FROM entries AS e WHERE e.account_id = b.account_id)
+            """,
+            (account_id,),
+        )
+        connection.execute(
+            """
+            DELETE FROM accounts AS a
+            WHERE a.id = %s
+              AND NOT EXISTS (SELECT 1 FROM entries AS e WHERE e.account_id = a.id)
+            """,
+            (account_id,),
+        )
 
 
 def test_deposit_and_withdrawal_post_balanced_entries_and_update_balances(

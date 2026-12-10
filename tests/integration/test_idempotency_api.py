@@ -13,7 +13,6 @@ from app.db.pool import close_pool, create_pool
 from app.db.repositories import (
     AccountBalance,
     AccountBalanceRepository,
-    AccountRepository,
     IdempotencyKeyRepository,
 )
 from app.db.transaction import transaction_scope
@@ -24,6 +23,8 @@ from app.services.idempotency import IDEMPOTENCY_CLIENT_SCOPE
 from fastapi.testclient import TestClient
 from httpx import Response
 
+from tests.financial_fixtures import create_financial_test_account
+
 
 @pytest.fixture()
 def api_client() -> Iterator[TestClient]:
@@ -32,21 +33,7 @@ def api_client() -> Iterator[TestClient]:
 
 
 def _create_account(*, balance_minor: int = 0) -> Account:
-    account = Account(
-        id=uuid.uuid4(),
-        name=f"step24-{uuid.uuid4()}",
-        currency="USD",
-    )
-    with psycopg.connect(Settings().database_url) as connection:
-        AccountRepository.create(connection, account)
-        balance = AccountBalanceRepository.create_for_account(connection, account.id)
-        assert balance is not None
-        if balance_minor:
-            assert (
-                AccountBalanceRepository.update_balance(connection, account.id, balance_minor)
-                is not None
-            )
-    return account
+    return create_financial_test_account(name_prefix="step24", balance_minor=balance_minor)
 
 
 def _headers(key: str | None = None) -> dict[str, str]:
@@ -130,6 +117,7 @@ def test_new_key_replays_identical_response_and_rejects_changed_payload(
 ) -> None:
     source = _create_account(balance_minor=1_000)
     destination = _create_account(balance_minor=250) if operation == "transfer" else None
+    source_activity = _transactions_and_entries(source.id)
     payload = _payload(operation, source.id, None if destination is None else destination.id, 100)
     key = str(uuid.uuid4())
 
@@ -140,7 +128,7 @@ def test_new_key_replays_identical_response_and_rejects_changed_payload(
     assert first.status_code == replay.status_code == 201
     assert first.json() == replay.json()
     transaction_id = uuid.UUID(first.json()["id"])
-    assert _transactions_and_entries(source.id) == (1, 1)
+    assert _transactions_and_entries(source.id) == (source_activity[0] + 1, source_activity[1] + 1)
     assert _transaction_entry_totals(transaction_id) == (2, 0)
     assert _balance(source.id) == (900 if operation != "deposit" else 1_100)
     if destination is not None:
@@ -157,7 +145,7 @@ def test_new_key_replays_identical_response_and_rejects_changed_payload(
     conflict = _post(api_client, operation, conflicting_payload, key)
     assert conflict.status_code == 409
     assert _idempotency_record(key) == original_record
-    assert _transactions_and_entries(source.id) == (1, 1)
+    assert _transactions_and_entries(source.id) == (source_activity[0] + 1, source_activity[1] + 1)
     assert _transaction_entry_totals(transaction_id) == (2, 0)
     assert _balance(source.id) == (900 if operation != "deposit" else 1_100)
 
@@ -166,6 +154,7 @@ def test_missing_and_malformed_keys_are_rejected_without_claiming_a_key(
     api_client: TestClient,
 ) -> None:
     account = _create_account(balance_minor=10)
+    activity_before = _transactions_and_entries(account.id)
     payload = {"account_id": str(account.id), "amount_minor": 1}
 
     missing = api_client.post("/deposits", json=payload)
@@ -173,7 +162,7 @@ def test_missing_and_malformed_keys_are_rejected_without_claiming_a_key(
     too_long = api_client.post("/deposits", json=payload, headers=_headers("k" * 256))
 
     assert missing.status_code == malformed.status_code == too_long.status_code == 422
-    assert _transactions_and_entries(account.id) == (0, 0)
+    assert _transactions_and_entries(account.id) == activity_before
     assert _balance(account.id) == 10
 
 
@@ -215,6 +204,7 @@ def test_financial_failure_rolls_back_key_response_and_ledger_then_allows_retry(
 ) -> None:
     source = _create_account(balance_minor=100)
     destination = _create_account()
+    source_activity = _transactions_and_entries(source.id)
     key = str(uuid.uuid4())
     payload = _payload("transfer", source.id, destination.id, 25)
     original_update = AccountBalanceRepository.update_balance
@@ -232,7 +222,7 @@ def test_financial_failure_rolls_back_key_response_and_ledger_then_allows_retry(
     failed = _post(api_client, "transfer", payload, key)
     assert failed.status_code == 500
     assert _idempotency_record(key) is None
-    assert _transactions_and_entries(source.id) == (0, 0)
+    assert _transactions_and_entries(source.id) == source_activity
     assert _balance(source.id) == 100
     assert _balance(destination.id) == 0
 
@@ -240,7 +230,7 @@ def test_financial_failure_rolls_back_key_response_and_ledger_then_allows_retry(
     retried = _post(api_client, "transfer", payload, key)
     assert retried.status_code == 201
     assert _idempotency_record(key) is not None
-    assert _transactions_and_entries(source.id) == (1, 1)
+    assert _transactions_and_entries(source.id) == (source_activity[0] + 1, source_activity[1] + 1)
     assert _transaction_entry_totals(uuid.UUID(retried.json()["id"])) == (2, 0)
     assert _balance(source.id) == 75
     assert _balance(destination.id) == 25
@@ -251,6 +241,7 @@ def test_twenty_concurrent_identical_requests_create_one_transfer(
 ) -> None:
     source = _create_account(balance_minor=1_000)
     destination = _create_account()
+    source_activity = _transactions_and_entries(source.id)
     payload = _payload("transfer", source.id, destination.id, 10)
     key = str(uuid.uuid4())
     request_count = 20
@@ -267,7 +258,7 @@ def test_twenty_concurrent_identical_requests_create_one_transfer(
     assert {status for status, _ in responses} == {201}
     bodies = [body for _, body in responses]
     assert all(body == bodies[0] for body in bodies)
-    assert _transactions_and_entries(source.id) == (1, 1)
+    assert _transactions_and_entries(source.id) == (source_activity[0] + 1, source_activity[1] + 1)
     assert _transaction_entry_totals(uuid.UUID(bodies[0]["id"])) == (2, 0)
     assert _balance(source.id) == 990
     assert _balance(destination.id) == 10
@@ -278,6 +269,7 @@ def test_twenty_concurrent_identical_requests_create_one_transfer(
 def test_concurrent_conflicting_payloads_allow_only_one_winner(api_client: TestClient) -> None:
     source = _create_account(balance_minor=1_000)
     destination = _create_account()
+    source_activity = _transactions_and_entries(source.id)
     key = str(uuid.uuid4())
     payloads = (
         _payload("transfer", source.id, destination.id, 100),
@@ -300,7 +292,7 @@ def test_concurrent_conflicting_payloads_allow_only_one_winner(api_client: TestC
     assert len(winners) == len(conflicts) == 1
     winning_amount = winners[0]["amount_minor"]
     assert any(amount == winning_amount for _, _, amount in results)
-    assert _transactions_and_entries(source.id) == (1, 1)
+    assert _transactions_and_entries(source.id) == (source_activity[0] + 1, source_activity[1] + 1)
     assert _transaction_entry_totals(uuid.UUID(winners[0]["id"])) == (2, 0)
     assert _balance(source.id) == 1_000 - winning_amount
     assert _balance(destination.id) == winning_amount

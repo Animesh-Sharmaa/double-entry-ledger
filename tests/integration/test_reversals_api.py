@@ -9,11 +9,13 @@ from typing import Any
 import psycopg
 import pytest
 from app.config import Settings
-from app.db.repositories import AccountBalance, AccountBalanceRepository, AccountRepository
+from app.db.repositories import AccountBalance, AccountBalanceRepository
 from app.domain.entities import Account, AccountStatus
 from app.main import create_app
 from fastapi.testclient import TestClient
 from httpx import Response
+
+from tests.financial_fixtures import create_financial_test_account
 
 
 @pytest.fixture()
@@ -28,23 +30,12 @@ def _create_account(
     overdraft_limit_minor: int = 0,
     status: AccountStatus = AccountStatus.ACTIVE,
 ) -> Account:
-    account = Account(
-        id=uuid.uuid4(),
-        name=f"step25-{uuid.uuid4()}",
-        currency="USD",
+    return create_financial_test_account(
+        name_prefix="step25",
+        balance_minor=balance_minor,
         overdraft_limit_minor=overdraft_limit_minor,
         status=status,
     )
-    with psycopg.connect(Settings().database_url) as connection:
-        AccountRepository.create(connection, account)
-        balance = AccountBalanceRepository.create_for_account(connection, account.id)
-        assert balance is not None
-        if balance_minor:
-            assert (
-                AccountBalanceRepository.update_balance(connection, account.id, balance_minor)
-                is not None
-            )
-    return account
 
 
 def _headers(key: str | None = None) -> dict[str, str]:

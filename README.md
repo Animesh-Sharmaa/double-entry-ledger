@@ -4,7 +4,7 @@
 
 A double-entry ledger backend service designed so that money is never created or lost, even under concurrent requests, retries, and failures.
 
-> **Current Status:** Step 25 (Reversals) — Posted transactions can be corrected with one immutable, full reversal.
+> **Current Status:** Step 26 (Reconciliation) — Read-only checks report ledger and balance inconsistencies.
 
 ## Technology Stack
 
@@ -116,6 +116,12 @@ Keys are retained for 24 hours from the latest successful claim. After that wind
 The original transaction row is locked while reversal eligibility is checked. The service then locks all affected balance rows in ascending account UUID order before inserting reversal entries and updating balances in one database transaction. The existing partial unique index on `transactions.reverses_transaction_id` is the database-level at-most-once guard; no migration is required. Reversal requests use the existing idempotency store, so the same key and request replay the original reversal response.
 
 Reversals follow normal account rules: every affected account must be active, and each debit must remain within that account's configured overdraft limit. If spent counterparty funds would make a reversal exceed the limit, the complete reversal is rejected with `422`; the service does not grant extra overdraft or post partial reversal entries.
+
+## Reconciliation
+
+`GET /admin/reconciliation` and `python -m app.reconcile` run the same read-only reconciliation service. The report checks per-currency global totals, transaction entry counts, sums and single-currency membership, stored versus calculated account balances, missing or orphan references and balance rows, reversal links and at-most-once relationships, and whether reversal entries exactly negate the original entries. The API returns `consistent` or `inconsistent`, per-check pass/fail results, counts, and discrepancy identifiers with relevant stored/calculated values. No reconciliation path changes accounts, balances, transactions, or entries.
+
+The CLI exits `0` when the ledger is consistent, `1` when discrepancies are found, and `2` when the check cannot complete because of a database/connection failure. Each run uses a repeatable-read, read-only PostgreSQL snapshot so all checks examine the same point in time. Queries aggregate in PostgreSQL and use the existing transaction and account entry indexes; global checks necessarily scan ledger data, and discrepancies are returned in full rather than silently truncated. Run large reconciliations during a suitable low-traffic period; a separate replica or incremental strategy may be appropriate as the ledger grows.
 
 ## Prerequisites
 

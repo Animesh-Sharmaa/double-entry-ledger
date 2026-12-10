@@ -7,6 +7,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from app.api.accounts import router as accounts_router
+from app.api.admin import router as admin_router
 from app.api.health import router as health_router
 from app.api.ledger import router as ledger_router
 from app.api.transfers import router as transfers_router
@@ -60,6 +61,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(accounts_router)
     application.include_router(transfers_router)
     application.include_router(ledger_router)
+    application.include_router(admin_router)
     application.include_router(health_router)
 
     @application.exception_handler(AccountNotFoundError)

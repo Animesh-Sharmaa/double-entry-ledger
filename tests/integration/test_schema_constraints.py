@@ -164,62 +164,48 @@ def test_system_accounts_seeded_and_idempotent(db_conn: psycopg.Connection) -> N
         assert count_row is not None and count_row[0] == 2
 
 
-def test_balanced_transaction_succeeds_at_commit(db_dsn: str) -> None:
-    """A balanced two-entry transaction commits cleanly and can be queried."""
+def test_balanced_transaction_satisfies_deferred_constraint(db_conn: psycopg.Connection) -> None:
+    """A balanced transaction passes deferred checks without committing test rows."""
     alice_id = uuid.uuid4()
     bob_id = uuid.uuid4()
     tx_id = uuid.uuid4()
 
-    with psycopg.connect(db_dsn) as conn:
-        try:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO accounts (id, name, currency, overdraft_limit_minor, status)
-                    VALUES (%s, 'Alice', 'USD', 0, 'active'),
-                           (%s, 'Bob', 'USD', 0, 'active')
-                    """,
-                    (alice_id, bob_id),
-                )
-                cur.execute(
-                    """
-                    INSERT INTO account_balances (account_id, balance_minor, overdraft_limit_minor)
-                    VALUES (%s, 1000, 0), (%s, 0, 0)
-                    """,
-                    (alice_id, bob_id),
-                )
-                cur.execute(
-                    """
-                    INSERT INTO transactions (id, type, description)
-                    VALUES (%s, 'transfer', 'balanced commit test')
-                    """,
-                    (tx_id,),
-                )
-                cur.execute(
-                    """
-                    INSERT INTO entries (transaction_id, account_id, amount_minor)
-                    VALUES (%s, %s, -500)
-                    """,
-                    (tx_id, alice_id),
-                )
-                cur.execute(
-                    """
-                    INSERT INTO entries (transaction_id, account_id, amount_minor)
-                    VALUES (%s, %s, 500)
-                    """,
-                    (tx_id, bob_id),
-                )
-            conn.commit()
+    with db_conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO accounts (id, name, currency, overdraft_limit_minor, status)
+            VALUES (%s, 'Alice', 'USD', 0, 'active'),
+                   (%s, 'Bob', 'USD', 0, 'active')
+            """,
+            (alice_id, bob_id),
+        )
+        cur.execute(
+            """
+            INSERT INTO account_balances (account_id, balance_minor, overdraft_limit_minor)
+            VALUES (%s, 1000, 0), (%s, 0, 0)
+            """,
+            (alice_id, bob_id),
+        )
+        cur.execute(
+            """
+            INSERT INTO transactions (id, type, description)
+            VALUES (%s, 'transfer', 'balanced deferred-constraint test')
+            """,
+            (tx_id,),
+        )
+        cur.execute(
+            """
+            INSERT INTO entries (transaction_id, account_id, amount_minor)
+            VALUES (%s, %s, -500), (%s, %s, 500)
+            """,
+            (tx_id, alice_id, tx_id, bob_id),
+        )
 
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT SUM(amount_minor) FROM entries WHERE transaction_id = %s", (tx_id,)
-                )
-                sum_row = cur.fetchone()
-                assert sum_row is not None and sum_row[0] == 0
-        finally:
-            # Clean up pending state; committed ledger rows remain immutable.
-            conn.rollback()
+    db_conn.execute("SET CONSTRAINTS trg_transactions_zero_sum, trg_entries_zero_sum IMMEDIATE")
+    sum_row = db_conn.execute(
+        "SELECT SUM(amount_minor) FROM entries WHERE transaction_id = %s", (tx_id,)
+    ).fetchone()
+    assert sum_row is not None and sum_row[0] == 0
 
 
 def test_unbalanced_transaction_rejected_on_commit(db_dsn: str) -> None:

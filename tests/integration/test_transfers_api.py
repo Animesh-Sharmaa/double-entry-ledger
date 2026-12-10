@@ -6,10 +6,12 @@ from collections.abc import Iterator
 import psycopg
 import pytest
 from app.config import Settings
-from app.db.repositories import AccountBalance, AccountBalanceRepository, AccountRepository
+from app.db.repositories import AccountBalance, AccountBalanceRepository
 from app.domain.entities import Account, AccountStatus
 from app.main import create_app
 from fastapi.testclient import TestClient
+
+from tests.financial_fixtures import create_financial_test_account
 
 
 @pytest.fixture()
@@ -26,22 +28,14 @@ def _create_account(
     overdraft_limit_minor: int = 0,
     status: AccountStatus = AccountStatus.ACTIVE,
 ) -> Account:
-    """Create a test account and matching stored balance in PostgreSQL."""
-    account = Account(
-        id=uuid.uuid4(),
-        name=f"step21-{uuid.uuid4()}",
+    """Create a test account with any opening funds posted to the ledger."""
+    return create_financial_test_account(
+        name_prefix="step21",
         currency=currency,
+        balance_minor=balance_minor,
         overdraft_limit_minor=overdraft_limit_minor,
         status=status,
     )
-    with psycopg.connect(Settings().database_url) as connection:
-        AccountRepository.create(connection, account)
-        balance = AccountBalanceRepository.create_for_account(connection, account.id)
-        assert balance is not None
-        if balance_minor != 0:
-            updated = AccountBalanceRepository.update_balance(connection, account.id, balance_minor)
-            assert updated is not None
-    return account
 
 
 def _delete_accounts(account_ids: tuple[uuid.UUID, ...]) -> None:
@@ -50,10 +44,21 @@ def _delete_accounts(account_ids: tuple[uuid.UUID, ...]) -> None:
         return
     with psycopg.connect(Settings().database_url) as connection:
         connection.execute(
-            "DELETE FROM account_balances WHERE account_id = ANY(%s)",
+            """
+            DELETE FROM account_balances AS b
+            WHERE b.account_id = ANY(%s)
+              AND NOT EXISTS (SELECT 1 FROM entries AS e WHERE e.account_id = b.account_id)
+            """,
             (list(account_ids),),
         )
-        connection.execute("DELETE FROM accounts WHERE id = ANY(%s)", (list(account_ids),))
+        connection.execute(
+            """
+            DELETE FROM accounts AS a
+            WHERE a.id = ANY(%s)
+              AND NOT EXISTS (SELECT 1 FROM entries AS e WHERE e.account_id = a.id)
+            """,
+            (list(account_ids),),
+        )
 
 
 def _read_balances(account_ids: tuple[uuid.UUID, ...]) -> dict[uuid.UUID, int]:

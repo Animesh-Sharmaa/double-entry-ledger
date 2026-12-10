@@ -55,9 +55,18 @@ def _create_account(
         AccountRepository.create(connection, account)
         created_balance = AccountBalanceRepository.create_for_account(connection, account.id)
         assert created_balance is not None
-        if balance:
-            updated = AccountBalanceRepository.update_balance(connection, account.id, balance)
-            assert updated is not None
+    if balance > 0:
+        LedgerMovementService(pool).deposit(
+            account_id=account.id,
+            amount_minor=balance,
+            description="test fixture opening funds",
+        )
+    elif balance < 0:
+        LedgerMovementService(pool).withdraw(
+            account_id=account.id,
+            amount_minor=-balance,
+            description="test fixture opening overdraft",
+        )
     return account
 
 
@@ -80,14 +89,13 @@ def _balance_rows(
 
 
 def _assert_ledger_consistency(
-    pool: ConnectionPool[psycopg.Connection], opening_balances: dict[uuid.UUID, int]
+    pool: ConnectionPool[psycopg.Connection], account_ids: tuple[uuid.UUID, ...]
 ) -> None:
-    account_ids = tuple(opening_balances)
     states = _balance_rows(pool, account_ids)
     assert set(states) == set(account_ids)
-    for account_id, opening_balance in opening_balances.items():
+    for account_id in account_ids:
         balance, overdraft_limit, entry_total = states[account_id]
-        assert balance == opening_balance + entry_total
+        assert balance == entry_total
         assert balance >= -overdraft_limit
 
     with transaction_scope(pool) as connection:
@@ -130,7 +138,7 @@ def test_concurrent_withdrawals_never_exceed_funds_or_leave_partial_rows(
     successes = sum(outcomes)
     assert successes == 10
     assert _balance_rows(db_pool, (account.id,))[account.id][0] == 0
-    _assert_ledger_consistency(db_pool, {account.id: 1_000})
+    _assert_ledger_consistency(db_pool, (account.id,))
 
     with transaction_scope(db_pool) as connection:
         count = connection.execute(
@@ -166,7 +174,7 @@ def test_opposing_transfers_complete_with_deterministic_lock_order(
         transaction_ids = (forward.result(timeout=10.0), reverse.result(timeout=10.0))
 
     assert len(set(transaction_ids)) == 2
-    _assert_ledger_consistency(db_pool, {account_a.id: 5_000, account_b.id: 5_000})
+    _assert_ledger_consistency(db_pool, (account_a.id, account_b.id))
     states = _balance_rows(db_pool, (account_a.id, account_b.id))
     assert states[account_a.id][0] == 5_000
     assert states[account_b.id][0] == 5_000
@@ -221,7 +229,7 @@ def test_hot_account_contention_observes_real_postgresql_lock_waits(
 
     assert peak_waiters >= 1
     assert _balance_rows(db_pool, (account.id,))[account.id][0] == operation_count
-    _assert_ledger_consistency(db_pool, {account.id: 0})
+    _assert_ledger_consistency(db_pool, (account.id,))
     print(
         "hot-account contention: "
         f"operations={operation_count}, successes={operation_count}, "
@@ -258,7 +266,7 @@ def test_one_hundred_parallel_overlapping_transfers_conserve_money(
 
     assert len(set(transaction_ids)) == operation_count
     openings = {account.id: (1_000 if account.id == source.id else 0) for account in accounts}
-    _assert_ledger_consistency(db_pool, openings)
+    _assert_ledger_consistency(db_pool, tuple(openings))
     states = _balance_rows(db_pool, tuple(openings))
     assert sum(state[0] for state in states.values()) == sum(openings.values())
     assert states[source.id][0] == 900
@@ -318,7 +326,7 @@ def test_lock_timeout_rolls_back_and_maps_to_service_unavailable() -> None:
                 "SELECT COUNT(*) FROM entries WHERE account_id = %s", (account.id,)
             ).fetchone()
             transaction_count = connection.execute("SELECT COUNT(*) FROM transactions").fetchone()
-        assert row == (0,)
+        assert row == (1,)
         assert transaction_count == before_transactions
     finally:
         close_pool(verify_pool)
