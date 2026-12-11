@@ -17,6 +17,7 @@ from app.db.transaction import transaction_scope
 from app.domain.entities import Account, Transaction
 from app.domain.money import Money
 from app.domain.validation import build_reversal_transaction
+from app.observability.events import log_financial_operation
 from app.services.accounts import AccountConsistencyError
 from app.services.idempotency import (
     IdempotencyContext,
@@ -58,6 +59,7 @@ class ReversalService:
         )
         if isinstance(result, StoredHttpResponse):
             raise RuntimeError("A non-idempotent reversal returned a stored response.")
+        log_financial_operation("reversal", result.id)
         return result
 
     def reverse_idempotent(
@@ -75,6 +77,7 @@ class ReversalService:
         )
         if not isinstance(result, StoredHttpResponse):
             raise RuntimeError("An idempotent reversal did not return its stored response.")
+        log_financial_operation("reversal", uuid.UUID(str(result.body["id"])))
         return result
 
     def _execute(

@@ -17,6 +17,7 @@ from app.db.transaction import transaction_scope
 from app.domain.entities import Account, Entry, Transaction, TransactionType
 from app.domain.money import Money
 from app.domain.validation import validate_transfer
+from app.observability.events import log_financial_operation
 from app.services.accounts import AccountConsistencyError, AccountNotFoundError
 from app.services.idempotency import (
     IdempotencyContext,
@@ -68,6 +69,7 @@ class TransferService:
         )
         if isinstance(result, StoredHttpResponse):
             raise RuntimeError("A non-idempotent transfer returned a stored response.")
+        log_financial_operation("transfer", result.transaction.id)
         return result
 
     def transfer_idempotent(
@@ -89,6 +91,7 @@ class TransferService:
         )
         if not isinstance(result, StoredHttpResponse):
             raise RuntimeError("An idempotent transfer did not return its stored response.")
+        log_financial_operation("transfer", uuid.UUID(str(result.body["id"])))
         return result
 
     def _execute_transfer(

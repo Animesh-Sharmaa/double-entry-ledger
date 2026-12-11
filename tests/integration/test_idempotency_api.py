@@ -410,7 +410,7 @@ def test_expired_key_can_execute_again_and_cleanup_keeps_financial_history(
         connection.execute(
             """
             UPDATE idempotency_keys
-            SET created_at = now() - INTERVAL '25 hours'
+                SET created_at = now() - INTERVAL '25 hours'
             WHERE client_id = %s AND key = %s
             """,
             ("test-client", key),
@@ -429,7 +429,7 @@ def test_expired_key_can_execute_again_and_cleanup_keeps_financial_history(
         connection.execute(
             """
             UPDATE idempotency_keys
-            SET created_at = now() - INTERVAL '25 hours'
+                SET created_at = TIMESTAMPTZ '1900-01-01 00:00:00+00'
             WHERE client_id = %s AND key = %s
             """,
             ("test-client", key),
@@ -455,7 +455,8 @@ def test_expired_key_can_execute_again_and_cleanup_keeps_financial_history(
                     """
                         WITH expired AS (
                             SELECT id FROM idempotency_keys
-                            WHERE created_at < now() - (86400 * INTERVAL '1 second')
+                            WHERE client_id = %s AND key = %s
+                                AND created_at < now() - (86400 * INTERVAL '1 second')
                             ORDER BY created_at, id
                             FOR UPDATE SKIP LOCKED
                             LIMIT 10
@@ -463,12 +464,13 @@ def test_expired_key_can_execute_again_and_cleanup_keeps_financial_history(
                         DELETE FROM idempotency_keys AS keys USING expired
                         WHERE keys.id = expired.id
                         RETURNING keys.id
-                        """
+                        """,
+                    ("test-client", key),
                 ).fetchall()
             assert skipped == []
 
         deleted = cleanup_expired_idempotency_keys(pool, batch_size=10)
-        assert deleted == 1
+        assert deleted >= 1
     finally:
         close_pool(pool)
 

@@ -21,6 +21,7 @@ from app.db.transaction import DatabaseUnavailableError, transaction_scope
 from app.domain.entities import Account, Entry, Transaction, TransactionType
 from app.domain.exceptions import CurrencyMismatchError, InvalidAccountStateError
 from app.domain.money import Money
+from app.observability.events import log_financial_operation
 from app.services.accounts import AccountConsistencyError, AccountNotFoundError
 from app.services.idempotency import (
     IdempotencyContext,
@@ -125,6 +126,7 @@ class LedgerMovementService:
         )
         if isinstance(result, StoredHttpResponse):
             raise RuntimeError("A non-idempotent deposit returned a stored response.")
+        log_financial_operation("deposit", result.transaction.id)
         return result
 
     def withdraw(
@@ -138,6 +140,7 @@ class LedgerMovementService:
         )
         if isinstance(result, StoredHttpResponse):
             raise RuntimeError("A non-idempotent withdrawal returned a stored response.")
+        log_financial_operation("withdrawal", result.transaction.id)
         return result
 
     def deposit_idempotent(
@@ -157,6 +160,7 @@ class LedgerMovementService:
         )
         if not isinstance(result, StoredHttpResponse):
             raise RuntimeError("An idempotent deposit did not return its stored response.")
+        log_financial_operation("deposit", uuid.UUID(str(result.body["id"])))
         return result
 
     def withdraw_idempotent(
@@ -176,6 +180,7 @@ class LedgerMovementService:
         )
         if not isinstance(result, StoredHttpResponse):
             raise RuntimeError("An idempotent withdrawal did not return its stored response.")
+        log_financial_operation("withdrawal", uuid.UUID(str(result.body["id"])))
         return result
 
     def _post(

@@ -1,5 +1,6 @@
 """Parameterized Psycopg repositories for the ledger schema."""
 
+import time
 import uuid
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -12,6 +13,7 @@ from psycopg.types.json import Jsonb
 
 from app.domain.entities import Account, AccountStatus, Entry, Transaction, TransactionType
 from app.domain.money import Money
+from app.observability.metrics import observe_lock_wait
 
 Row = dict[str, object]
 
@@ -202,18 +204,22 @@ class AccountBalanceRepository:
         if not ordered_ids:
             return ()
 
-        with connection.cursor(row_factory=dict_row) as cursor:
-            cursor.execute(
-                """
-                SELECT account_id, balance_minor, overdraft_limit_minor, version, updated_at
-                FROM account_balances
-                WHERE account_id = ANY(%s)
-                ORDER BY account_id
-                FOR UPDATE
-                """,
-                (list(ordered_ids),),
-            )
-            rows = cast(list[Row], cursor.fetchall())
+        started = time.perf_counter()
+        try:
+            with connection.cursor(row_factory=dict_row) as cursor:
+                cursor.execute(
+                    """
+                    SELECT account_id, balance_minor, overdraft_limit_minor, version, updated_at
+                    FROM account_balances
+                    WHERE account_id = ANY(%s)
+                    ORDER BY account_id
+                    FOR UPDATE
+                    """,
+                    (list(ordered_ids),),
+                )
+                rows = cast(list[Row], cursor.fetchall())
+        finally:
+            observe_lock_wait("account_balance", time.perf_counter() - started)
         return tuple(_balance_from_row(row) for row in rows)
 
 

@@ -111,7 +111,7 @@ During graceful shutdown, middleware refuses new HTTP requests with a structured
 
 ## API Security
 
-Every route except `GET /health` requires one `X-API-Key` header. Configure keys as semicolon-separated `client-id=key` pairs in `API_KEYS`; client IDs contain 1–64 letters, digits, dots, underscores, or hyphens, and keys contain 32–128 URL-safe characters. Keep keys in `.env` or a secret manager, rotate by temporarily configuring old and new keys together, then remove the old key. A client ID named `legacy` retains access to pre-Step-28 service-wide idempotency records; other clients have separate idempotency scopes. Invalid or missing credentials return `401`. Authentication compares SHA-256 digests in constant time and never logs submitted keys.
+Every route except `GET /health` and `GET /ready` requires one `X-API-Key` header. Configure keys as semicolon-separated `client-id=key` pairs in `API_KEYS`; client IDs contain 1–64 letters, digits, dots, underscores, or hyphens, and keys contain 32–128 URL-safe characters. Keep keys in `.env` or a secret manager, rotate by temporarily configuring old and new keys together, then remove the old key. A client ID named `legacy` retains access to pre-Step-28 service-wide idempotency records; other clients have separate idempotency scopes. Invalid or missing credentials return `401`. Authentication compares SHA-256 digests in constant time and never logs submitted keys.
 
 The default per-client limit is 100 requests per 60 seconds (`RATE_LIMIT_REQUESTS`, `RATE_LIMIT_WINDOW_SECONDS`); rejected requests return `429` with `Retry-After`. This is a conservative starting quota for a single-instance API and should be tuned to expected client throughput. The limiter is in memory and applies per API process. Deployments with multiple workers or replicas need a shared gateway or distributed limiter to enforce one global quota. The 65,536-byte body ceiling is sufficient for these compact JSON commands while bounding memory use. The default `MAX_TRANSACTION_AMOUNT_MINOR` of 1,000,000,000,000 (10 billion major currency units at two decimal places) is far below the signed PostgreSQL `BIGINT` limit but accommodates high-value transfers; deployments should lower it to business policy or raise it deliberately. `MAX_ACCOUNT_NAME_LENGTH=120` and `MAX_DESCRIPTION_LENGTH=500` cap stored user text while retaining the existing description size; `MAX_PAGE_SIZE=100` bounds query work. API keys use configurable `API_KEY_MIN_LENGTH=32` and `API_KEY_MAX_LENGTH=128` to require high-entropy tokens while allowing rotation formats.
 
@@ -191,13 +191,31 @@ Verify the service and database connectivity:
 
 ```bash
 curl http://localhost:8000/health
+curl http://localhost:8000/ready
 ```
 
-Expected response (`200 OK`):
+`/health` is a liveness check for the API process and does not depend on PostgreSQL. `/ready` checks the configured runtime database pool and returns `503` while PostgreSQL is unavailable.
+
+Expected responses (`200 OK`):
 
 ```json
-{"status":"ok","database":"ok"}
+{"status":"ok"}
+{"status":"ready","database":"ok"}
 ```
+
+## Observability
+
+Application logs are single-line JSON records with a UTC timestamp, level, event, logger, and safe message. HTTP completion and financial-operation records carry `request_id`; financial-operation logs and successful financial responses identify the committed transaction. Send an `X-Request-ID` containing 1–128 ASCII letters, digits, `.`, `_`, `:`, or `-` to correlate a request; invalid or duplicate values are replaced with a generated UUID. The response always includes `X-Request-ID`. Request bodies, API keys, passwords, and database URLs are not logged.
+
+`GET /metrics` returns Prometheus text exposition (protected by the same `X-API-Key` authentication as other application endpoints). It exposes `http_requests_total` split by method, route template, and status; `http_requests_success_total` and `http_requests_failure_total`; `http_request_duration_seconds`; `ledger_transfers_total` split by result; `ledger_db_lock_wait_seconds`; `ledger_db_pool_connections` split by used, idle, and maximum; and `ledger_db_pool_requests_waiting`. Routes use FastAPI templates so account IDs and other path values do not become metric labels. Metrics are process-local and reset when the service restarts.
+
+Inspect the endpoint locally with a configured API key:
+
+```bash
+curl -H "X-API-Key: $API_KEY" http://localhost:8000/metrics
+```
+
+Use `/health` for process liveness and `/ready` for database readiness in container or orchestrator probes. A `200` from `/health` does not guarantee the database is ready; `/ready` returns `503` when the pool is missing or cannot execute its connectivity check. Both endpoints return safe status only and disclose no connection details.
 
 Stop the services:
 

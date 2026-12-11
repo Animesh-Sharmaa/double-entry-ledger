@@ -54,7 +54,11 @@ def test_authentication_requires_a_single_valid_key() -> None:
 
 def test_health_is_public_and_invalid_key_configuration_fails_closed() -> None:
     client = TestClient(create_app(Settings(api_keys="")))
-    assert client.get("/health").status_code == 503
+    assert client.get("/health").status_code == 200
+    readiness = client.get("/ready")
+    assert readiness.status_code == 503
+    assert readiness.json() == {"status": "not_ready", "database": "unreachable"}
+    assert client.get("/metrics").status_code == 503
     unavailable = client.get("/accounts")
     assert unavailable.status_code == 503
     assert unavailable.json()["error"]["code"] == "api_key_configuration_error"

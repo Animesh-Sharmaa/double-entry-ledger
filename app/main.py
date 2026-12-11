@@ -19,10 +19,13 @@ from app.api.errors import (
 from app.api.health import router as health_router
 from app.api.ledger import router as ledger_router
 from app.api.lifecycle import RequestDrainMiddleware, RequestLifecycle
+from app.api.metrics import router as metrics_router
 from app.api.security import SecurityMiddleware
 from app.api.transfers import router as transfers_router
 from app.config import Settings, get_settings
 from app.db.pool import close_pool, create_pool
+from app.observability.logging import configure_json_logging
+from app.observability.middleware import ObservabilityMiddleware
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +33,7 @@ logger = logging.getLogger(__name__)
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Create and configure the API and its bounded request-draining lifecycle."""
     resolved_settings = settings or get_settings()
+    configure_json_logging(resolved_settings.log_level)
     lifecycle = RequestLifecycle()
 
     @asynccontextmanager
@@ -74,6 +78,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.state.request_lifecycle = lifecycle
     application.add_middleware(SecurityMiddleware, settings=resolved_settings)
     application.add_middleware(RequestDrainMiddleware, lifecycle=lifecycle)
+    application.add_middleware(ObservabilityMiddleware)
     application.add_exception_handler(RequestValidationError, handle_validation_error)
     application.add_exception_handler(StarletteHTTPException, handle_http_exception)
     application.add_exception_handler(Exception, handle_application_exception)
@@ -83,6 +88,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(ledger_router)
     application.include_router(admin_router)
     application.include_router(health_router)
+    application.include_router(metrics_router)
 
     return application
 

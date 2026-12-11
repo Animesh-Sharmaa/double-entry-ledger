@@ -197,6 +197,7 @@ def create_deposit(
             client_id=request.state.idempotency_client_id,
         ),
     )
+    request.state.transaction_id = result.body.get("id")
     return _stored_response(result)
 
 
@@ -220,6 +221,7 @@ def create_withdrawal(
             client_id=request.state.idempotency_client_id,
         ),
     )
+    request.state.transaction_id = result.body.get("id")
     return _stored_response(result)
 
 
@@ -261,6 +263,7 @@ def reverse_transaction(
             client_id=request.state.idempotency_client_id,
         ),
     )
+    request.state.transaction_id = response.body.get("id")
     return _stored_response(response)
 
 

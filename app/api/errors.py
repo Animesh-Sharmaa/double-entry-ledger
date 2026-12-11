@@ -223,6 +223,8 @@ def _log_server_failure(request: Request, exc: Exception, code: str) -> None:
         "request_method": request.method,
         "request_path": request.url.path,
         "exception_type": type(exc).__name__,
+        "event_name": "request_failed",
+        "request_id": getattr(request.state, "request_id", None),
     }
     if isinstance(exc, DatabaseConcurrencyError | psycopg.Error) and exc.sqlstate is not None:
         extra["sqlstate"] = exc.sqlstate
@@ -310,5 +312,8 @@ async def handle_application_exception(request: Request, exc: Exception) -> JSON
     spec = _exception_spec(exc)
     if spec.status_code >= 500:
         _log_server_failure(request, exc, spec.code)
-    headers = {"Retry-After": "1"} if isinstance(exc, DatabaseConcurrencyError) else None
-    return make_error_response(spec.status_code, spec.code, spec.message, headers=headers)
+    headers = {"Retry-After": "1"} if isinstance(exc, DatabaseConcurrencyError) else {}
+    request_id = getattr(request.state, "request_id", None)
+    if request_id:
+        headers["X-Request-ID"] = request_id
+    return make_error_response(spec.status_code, spec.code, spec.message, headers=headers or None)

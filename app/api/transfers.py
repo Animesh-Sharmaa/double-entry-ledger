@@ -127,4 +127,5 @@ def create_transfer(
             client_id=request.state.idempotency_client_id,
         ),
     )
+    request.state.transaction_id = result.body.get("id")
     return _stored_response(result)
