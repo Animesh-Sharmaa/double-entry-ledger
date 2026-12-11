@@ -275,6 +275,21 @@ def test_transactions_are_immutable(db_conn: psycopg.Connection) -> None:
         cur.execute("ROLLBACK TO SAVEPOINT sp_delete_tx")
 
 
+def _balance_update_is_rejected(
+    connection: psycopg.Connection, account_id: uuid.UUID, balance_minor: int
+) -> bool:
+    """Return whether PostgreSQL's balance checks reject the proposed update."""
+    try:
+        with connection.transaction():
+            connection.execute(
+                "UPDATE account_balances SET balance_minor = %s WHERE account_id = %s",
+                (balance_minor, account_id),
+            )
+    except errors.CheckViolation:
+        return True
+    return False
+
+
 def test_overdraft_limit_enforced(db_conn: psycopg.Connection) -> None:
     """account_balances rejects balances below -overdraft_limit_minor."""
     with db_conn.cursor() as cur:
@@ -283,26 +298,11 @@ def test_overdraft_limit_enforced(db_conn: psycopg.Connection) -> None:
             cur, name="Margin", overdraft_limit_minor=1000, balance_minor=0
         )
 
-        cur.execute("SAVEPOINT sp_no_overdraft")
-        with pytest.raises(errors.CheckViolation):
-            cur.execute(
-                "UPDATE account_balances SET balance_minor = -1 WHERE account_id = %s",
-                (alice_id,),
-            )
-        cur.execute("ROLLBACK TO SAVEPOINT sp_no_overdraft")
+        assert _balance_update_is_rejected(db_conn, alice_id, -1)
 
         # Within configured overdraft limit (-1000) succeeds; -1001 fails.
-        cur.execute(
-            "UPDATE account_balances SET balance_minor = -1000 WHERE account_id = %s",
-            (overdraft_id,),
-        )
-        cur.execute("SAVEPOINT sp_exceed_overdraft")
-        with pytest.raises(errors.CheckViolation):
-            cur.execute(
-                "UPDATE account_balances SET balance_minor = -1001 WHERE account_id = %s",
-                (overdraft_id,),
-            )
-        cur.execute("ROLLBACK TO SAVEPOINT sp_exceed_overdraft")
+        assert not _balance_update_is_rejected(db_conn, overdraft_id, -1000)
+        assert _balance_update_is_rejected(db_conn, overdraft_id, -1001)
 
 
 def test_overdraft_limit_must_match_account(db_conn: psycopg.Connection) -> None:

@@ -253,3 +253,13 @@ Or run all checks together:
 ```bash
 make check
 ```
+
+## Advanced Testing (Step 30)
+
+Hypothesis property sequences, transfer failure injection, backend interruption/recovery, and
+negative locking/constraint proofs run against disposable PostgreSQL databases. The suite reports
+coverage findings and maps each financial invariant to tests in
+[`docs/30-advanced-testing.md`](docs/30-advanced-testing.md). Run the full suite with `make test`;
+the Step 30-specific PostgreSQL scenarios can be run with
+`pytest tests/integration/test_advanced_testing.py` after configuring PostgreSQL and applying the
+project migrations. Those scenarios create and drop only databases with a `ledger_step30_` prefix.
