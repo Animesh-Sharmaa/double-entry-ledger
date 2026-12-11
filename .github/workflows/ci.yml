@@ -11,15 +11,23 @@ permissions:
 
 jobs:
   ci:
-    name: Lint, Typecheck, and Test
+    name: Lint, Typecheck, Test, and Build
     runs-on: ubuntu-latest
+    env:
+      POSTGRES_USER: ledger
+      POSTGRES_PASSWORD: ci-admin-${{ github.run_id }}-${{ github.run_attempt }}-ephemeral
+      POSTGRES_DB: ledger
+      LEDGER_RUNTIME_PASSWORD: ci-runtime-${{ github.repository_id }}-${{ github.run_id }}-${{ github.run_attempt }}-ephemeral
+      DATABASE_URL: postgresql://ledger_runtime:ci-runtime-${{ github.repository_id }}-${{ github.run_id }}-${{ github.run_attempt }}-ephemeral@localhost:5432/ledger
+      MIGRATION_DATABASE_URL: postgresql://ledger:ci-admin-${{ github.run_id }}-${{ github.run_attempt }}-ephemeral@localhost:5432/ledger
+      API_KEYS: ci-client=ci-api-key-${{ github.repository_id }}-${{ github.run_id }}-${{ github.run_attempt }}-ephemeral
 
     services:
       postgres:
         image: postgres:16-alpine
         env:
           POSTGRES_USER: ledger
-          POSTGRES_PASSWORD: ledger_ci_password
+          POSTGRES_PASSWORD: ci-admin-${{ github.run_id }}-${{ github.run_attempt }}-ephemeral
           POSTGRES_DB: ledger
         ports:
           - 5432:5432
@@ -56,15 +64,15 @@ jobs:
         run: make typecheck
 
       - name: Run database migrations
-        env:
-          DATABASE_URL: postgresql://ledger_runtime:ledger_ci_runtime_password_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ@localhost:5432/ledger
-          MIGRATION_DATABASE_URL: postgresql://ledger:ledger_ci_password@localhost:5432/ledger
         run: make migrate
 
       - name: Run pytest against PostgreSQL
         env:
           APP_ENV: test
-          DATABASE_URL: postgresql://ledger_runtime:ledger_ci_runtime_password_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ@localhost:5432/ledger
-          MIGRATION_DATABASE_URL: postgresql://ledger:ledger_ci_password@localhost:5432/ledger
-          API_KEYS: test-client=Test_API_Key_0123456789_abcdefghijklmnopqrstuvwxyz
         run: make test
+
+      - name: Validate Docker Compose configuration
+        run: docker compose config --quiet
+
+      - name: Build production runtime image
+        run: docker build --pull --tag double-entry-ledger:ci .

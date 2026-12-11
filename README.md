@@ -175,17 +175,29 @@ The CLI exits `0` when the ledger is consistent, `1` when discrepancies are foun
 
 ## Starting the Project
 
-Build and start PostgreSQL and the FastAPI service with Docker Compose:
+Build and start PostgreSQL, run one migration job, and then start the FastAPI service:
 
 ```bash
-make up
+docker compose up -d --build
+docker compose ps
 ```
 
-Apply the database schema and create the restricted runtime role:
+If the host ports in `.env` are already in use, set `POSTGRES_PORT` and/or `API_PORT` there to
+available ports before starting Compose. The API and migration job connect to PostgreSQL over the
+Compose network using the `db` service name, so changing the published host port does not change
+their database URL.
 
-```bash
-make migrate
-```
+The API waits for PostgreSQL health and successful completion of the one-shot `migrate` service.
+That single service applies Alembic migrations before the API starts; the API does not run a
+migration process. The administrative `MIGRATION_DATABASE_URL` is supplied only to the migration
+container. The API receives only the restricted `ledger_runtime` URL. Do not run `make migrate`
+concurrently with Compose startup.
+
+The multi-stage runtime image contains application dependencies without development tools and
+runs as UID 10001 (`ledger`). Secrets and environment-specific values are injected at runtime and
+are not Docker build arguments or image contents. The image health check probes `/health` for
+process liveness, while Compose checks `/ready` for database readiness. Compose allows 25 seconds
+for graceful shutdown, covering the API's in-flight request drain.
 
 Verify the service and database connectivity:
 
@@ -202,6 +214,33 @@ Expected responses (`200 OK`):
 {"status":"ok"}
 {"status":"ready","database":"ok"}
 ```
+
+Inspect the applied migration revision without exposing credentials:
+
+```bash
+docker compose exec -T db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT version_num FROM alembic_version"'
+```
+
+To build only the production image:
+
+```bash
+docker build --tag double-entry-ledger:local .
+```
+
+The Docker build context excludes environment files, database files, Git metadata, tests, caches,
+and benchmark tooling. Do not pass credentials through Docker build arguments. Provide them through
+the runtime environment, `.env`, or a secret manager. For password values used to construct
+PostgreSQL URLs in Compose, use URL-safe random strings (for example, `secrets.token_urlsafe(32)`).
+
+Restart the API without changing the PostgreSQL volume:
+
+```bash
+docker compose restart api
+curl http://localhost:8000/ready
+```
+
+`docker compose down` stops the services and preserves `postgres_data`. Avoid `docker compose down
+--volumes` when you need to keep the development database.
 
 ## Observability
 
@@ -227,8 +266,8 @@ make down
 
 | Command | Description |
 | :--- | :--- |
-| `make up` | Build and start PostgreSQL and API containers in detached mode |
-| `make down` | Stop and remove Docker Compose containers |
+| `make up` | Build and start PostgreSQL, the one-shot migration, and API containers |
+| `make down` | Stop and remove containers while retaining the PostgreSQL volume |
 | `make ps` | Show status of Docker Compose services |
 | `make logs` | Tail Docker Compose logs |
 | `make test` | Run the Pytest suite |
@@ -287,3 +326,10 @@ python -m scripts.run_performance
 The command prints JSON measurements and does not use or reset the persistent `ledger` database.
 Details of the measured environment, results, query plans, and pool-sizing decision are in
 [`docs/31-performance-report.md`](docs/31-performance-report.md).
+
+## CI
+
+GitHub Actions applies migrations to a disposable PostgreSQL 16 service, runs the complete
+PostgreSQL-backed test suite, Ruff lint and formatting, and Mypy, validates Compose configuration,
+and builds the production runtime image. CI's test credentials are used only by its ephemeral
+service and are not included in source images.

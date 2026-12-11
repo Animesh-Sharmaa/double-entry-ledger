@@ -7,7 +7,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB in .env}
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "${POSTGRES_PORT:-5433}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -17,14 +17,33 @@ services:
       retries: 10
       start_period: 5s
 
-  api:
+  migrate:
+    image: ${APP_IMAGE:-double-entry-ledger:local}
     build:
       context: .
       dockerfile: Dockerfile
-    restart: unless-stopped
+      target: runtime
+    restart: "no"
     depends_on:
       db:
         condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://ledger_runtime:${LEDGER_RUNTIME_PASSWORD:?Set LEDGER_RUNTIME_PASSWORD in .env}@db:5432/${POSTGRES_DB:?Set POSTGRES_DB in .env}
+      MIGRATION_DATABASE_URL: postgresql://${POSTGRES_USER:?Set POSTGRES_USER in .env}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/${POSTGRES_DB:?Set POSTGRES_DB in .env}
+    command: ["python", "-m", "alembic", "upgrade", "head"]
+
+  api:
+    image: ${APP_IMAGE:-double-entry-ledger:local}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    init: true
+    stop_grace_period: 25s
     environment:
       APP_NAME: ${APP_NAME:-double-entry-ledger}
       APP_ENV: ${APP_ENV:-development}
@@ -43,20 +62,21 @@ services:
       DB_POOL_TIMEOUT_SECONDS: ${DB_POOL_TIMEOUT_SECONDS:-5.0}
       DB_LOCK_TIMEOUT_MS: ${DB_LOCK_TIMEOUT_MS:-2000}
       DB_STATEMENT_TIMEOUT_MS: ${DB_STATEMENT_TIMEOUT_MS:-10000}
+      APP_SHUTDOWN_TIMEOUT_SECONDS: ${APP_SHUTDOWN_TIMEOUT_SECONDS:-10.0}
     ports:
-      - "8000:8000"
+      - "${API_PORT:-8000}:8000"
     healthcheck:
       test:
         [
           "CMD",
           "python",
           "-c",
-          "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')",
+          "import urllib.request; urllib.request.urlopen('http://localhost:8000/ready', timeout=2)",
         ]
       interval: 10s
-      timeout: 5s
+      timeout: 3s
       retries: 5
-      start_period: 10s
+      start_period: 20s
 
 volumes:
   postgres_data:
