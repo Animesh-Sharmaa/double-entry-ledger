@@ -204,3 +204,5 @@ The runner provisions disposable databases, seeds synthetic accounts through led
 ## Operations and design
 
 The [operations runbook](docs/operations-runbook.md) covers startup, migrations, reconciliation, observability, backups, recovery, and troubleshooting. [DESIGN.md](docs/DESIGN.md) records the domain model, transaction and locking flow, schema, security choices, known trade-offs, and proposed future scaling directions.
+
+For a project retrospective, implementation review, architecture walkthrough, interview Q&A, and evidence-based resume bullets, see [Step 35 preparation](docs/35-retrospective-interview-preparation.md).
