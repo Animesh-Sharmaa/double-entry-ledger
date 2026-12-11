@@ -57,11 +57,14 @@ jobs:
 
       - name: Run database migrations
         env:
-          DATABASE_URL: postgresql://ledger:ledger_ci_password@localhost:5432/ledger
+          DATABASE_URL: postgresql://ledger_runtime:ledger_ci_runtime_password_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ@localhost:5432/ledger
+          MIGRATION_DATABASE_URL: postgresql://ledger:ledger_ci_password@localhost:5432/ledger
         run: make migrate
 
       - name: Run pytest against PostgreSQL
         env:
           APP_ENV: test
-          DATABASE_URL: postgresql://ledger:ledger_ci_password@localhost:5432/ledger
+          DATABASE_URL: postgresql://ledger_runtime:ledger_ci_runtime_password_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ@localhost:5432/ledger
+          MIGRATION_DATABASE_URL: postgresql://ledger:ledger_ci_password@localhost:5432/ledger
+          API_KEYS: test-client=Test_API_Key_0123456789_abcdefghijklmnopqrstuvwxyz
         run: make test

@@ -40,6 +40,7 @@ class IdempotencyContext(Generic[T]):
     request_hash: str
     response_factory: Callable[[T], Mapping[str, object]]
     response_status: int = 201
+    client_id: str = IDEMPOTENCY_CLIENT_SCOPE
 
 
 def hash_request(operation: str, payload: Mapping[str, object]) -> str:
@@ -59,7 +60,7 @@ def claim_idempotency_response(
     """Claim a new or expired key, or return the response stored by a prior request."""
     claim = IdempotencyKeyRepository.claim(
         connection,
-        client_id=IDEMPOTENCY_CLIENT_SCOPE,
+        client_id=context.client_id,
         key=context.key,
         request_hash=context.request_hash,
         retention_seconds=IDEMPOTENCY_RETENTION_SECONDS,
@@ -84,7 +85,7 @@ def store_idempotency_response(
     """Persist the successful HTTP result before the financial transaction commits."""
     record = IdempotencyKeyRepository.save_response(
         connection,
-        client_id=IDEMPOTENCY_CLIENT_SCOPE,
+        client_id=context.client_id,
         key=context.key,
         response_status=context.response_status,
         response_body=response,

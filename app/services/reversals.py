@@ -91,9 +91,8 @@ class ReversalService:
                     if replay is not None:
                         return replay
 
-                original = TransactionRepository.get_by_id(
-                    connection, transaction_id, for_update=True
-                )
+                TransactionRepository.lock_for_reversal(connection, transaction_id)
+                original = TransactionRepository.get_by_id(connection, transaction_id)
                 if original is None:
                     raise ReversalNotFoundError(f"Transaction {transaction_id} does not exist.")
                 if TransactionRepository.has_reversal(connection, transaction_id):

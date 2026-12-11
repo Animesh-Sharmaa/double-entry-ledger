@@ -372,18 +372,14 @@ class TransactionRepository:
     def get_by_id(
         connection: psycopg.Connection,
         transaction_id: uuid.UUID,
-        *,
-        for_update: bool = False,
     ) -> Transaction | None:
-        """Fetch a transaction and its entries, optionally locking its header row."""
+        """Fetch a transaction and its entries without locking immutable ledger rows."""
         with connection.cursor(row_factory=dict_row) as cursor:
             query = """
                 SELECT id, type, reverses_transaction_id, description, metadata, created_at
                 FROM transactions
                 WHERE id = %s
             """
-            if for_update:
-                query += " FOR UPDATE"
             cursor.execute(query, (transaction_id,))
             row = _row(cursor)
         if row is None:
@@ -399,6 +395,14 @@ class TransactionRepository:
             description=cast(str | None, row["description"]),
             metadata=metadata,
             created_at=cast(datetime, row["created_at"]),
+        )
+
+    @staticmethod
+    def lock_for_reversal(connection: psycopg.Connection, transaction_id: uuid.UUID) -> None:
+        """Serialize reversal attempts without granting UPDATE on immutable transactions."""
+        connection.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(%s::text, 0))",
+            (str(transaction_id),),
         )
 
     @staticmethod

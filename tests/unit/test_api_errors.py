@@ -18,6 +18,8 @@ from app.services.ledger import InvalidEntryCursorError
 from fastapi.testclient import TestClient
 from psycopg_pool import PoolClosed, PoolTimeout
 
+from tests.security_helpers import AUTH_HEADERS
+
 
 def _test_client() -> TestClient:
     """Build an app without entering its database-backed lifespan."""
@@ -47,7 +49,7 @@ def _test_client() -> TestClient:
         ("internal", RuntimeError("SQL and password=private")),
     ):
         application.add_api_route(f"/_test/errors/{path}", _raise(exception), methods=["GET"])
-    return TestClient(application, raise_server_exceptions=False)
+    return TestClient(application, raise_server_exceptions=False, headers=AUTH_HEADERS)
 
 
 def test_domain_error_uses_stable_safe_error_envelope() -> None:
@@ -213,7 +215,9 @@ def test_http_exception_uses_the_same_response_envelope() -> None:
         raise HTTPException(status_code=422, detail="from_date must include a timezone.")
 
     application.add_api_route("/_test/http-error", bad_filter, methods=["GET"])
-    response = TestClient(application, raise_server_exceptions=False).get("/_test/http-error")
+    response = TestClient(application, raise_server_exceptions=False, headers=AUTH_HEADERS).get(
+        "/_test/http-error"
+    )
 
     assert response.status_code == 422
     assert response.json() == {

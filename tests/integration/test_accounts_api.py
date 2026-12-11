@@ -11,17 +11,21 @@ from app.domain.money import BIGINT_MAX
 from app.main import create_app
 from fastapi.testclient import TestClient
 
+from tests.security_helpers import AUTH_HEADERS
+
 
 @pytest.fixture()
 def api_client() -> Iterator[TestClient]:
     """Run the API with its real pool connected to the configured test database."""
-    with TestClient(create_app(Settings()), raise_server_exceptions=False) as client:
+    with TestClient(
+        create_app(Settings()), raise_server_exceptions=False, headers=AUTH_HEADERS
+    ) as client:
         yield client
 
 
 def _delete_account(account_id: uuid.UUID) -> None:
     """Remove an account fixture that has no ledger entries."""
-    with psycopg.connect(Settings().database_url) as connection:
+    with psycopg.connect(Settings().migration_database_url) as connection:
         connection.execute("DELETE FROM account_balances WHERE account_id = %s", (account_id,))
         connection.execute("DELETE FROM accounts WHERE id = %s", (account_id,))
 
@@ -58,6 +62,21 @@ def test_create_account_and_retrieve_account_and_balance(api_client: TestClient)
             "currency": "USD",
             "balance_minor": 0,
         }
+    finally:
+        _delete_account(account_id)
+
+
+def test_sql_injection_text_is_stored_as_account_name(api_client: TestClient) -> None:
+    injection_text = f"wallet'; DROP TABLE accounts; -- {uuid.uuid4()}"
+    created = api_client.post("/accounts", json={"name": injection_text, "currency": "USD"})
+    assert created.status_code == 201
+    account_id = uuid.UUID(created.json()["id"])
+    try:
+        assert api_client.get(f"/accounts/{account_id}").json()["name"] == injection_text
+        with psycopg.connect(Settings().migration_database_url) as connection:
+            assert connection.execute("SELECT to_regclass('public.accounts')").fetchone() == (
+                "accounts",
+            )
     finally:
         _delete_account(account_id)
 
@@ -144,7 +163,7 @@ def test_balance_insert_failure_rolls_back_account_insert(
     assert response.status_code == 500
     assert response.json()["error"]["code"] == "internal_error"
     assert "simulated balance insert failure" not in response.text
-    with psycopg.connect(Settings().database_url) as connection:
+    with psycopg.connect(Settings().migration_database_url) as connection:
         row = connection.execute(
             """
             SELECT

@@ -13,8 +13,10 @@ if config.config_file_name is not None:
 
 
 def _get_sqlalchemy_url() -> str:
-    """Resolve DATABASE_URL and ensure it uses the psycopg3 dialect."""
-    raw_url = get_settings().database_url
+    """Resolve MIGRATION_DATABASE_URL and ensure it uses the psycopg3 dialect."""
+    raw_url = get_settings().migration_database_url
+    if not raw_url:
+        raise RuntimeError("MIGRATION_DATABASE_URL must be configured for Alembic.")
     if raw_url.startswith("postgresql://"):
         return raw_url.replace("postgresql://", "postgresql+psycopg://", 1)
     if raw_url.startswith("postgres://"):

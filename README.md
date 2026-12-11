@@ -109,9 +109,17 @@ Database operations fail fast. The application does not automatically retry fina
 
 During graceful shutdown, middleware refuses new HTTP requests with a structured `503` and waits for accepted requests to finish for up to `APP_SHUTDOWN_TIMEOUT_SECONDS` (default 10 seconds). The application then closes the Psycopg pool within the remaining shutdown budget. Psycopg leaves checked-out connections open until returned; a connection is never forcibly closed while its transaction is using it. If a request exceeds the drain deadline, shutdown proceeds and the pool closes that connection only after it is returned. The ASGI server is responsible for stopping new socket accepts and applying its own graceful-shutdown deadline.
 
+## API Security
+
+Every route except `GET /health` requires one `X-API-Key` header. Configure keys as semicolon-separated `client-id=key` pairs in `API_KEYS`; client IDs contain 1–64 letters, digits, dots, underscores, or hyphens, and keys contain 32–128 URL-safe characters. Keep keys in `.env` or a secret manager, rotate by temporarily configuring old and new keys together, then remove the old key. A client ID named `legacy` retains access to pre-Step-28 service-wide idempotency records; other clients have separate idempotency scopes. Invalid or missing credentials return `401`. Authentication compares SHA-256 digests in constant time and never logs submitted keys.
+
+The default per-client limit is 100 requests per 60 seconds (`RATE_LIMIT_REQUESTS`, `RATE_LIMIT_WINDOW_SECONDS`); rejected requests return `429` with `Retry-After`. This is a conservative starting quota for a single-instance API and should be tuned to expected client throughput. The limiter is in memory and applies per API process. Deployments with multiple workers or replicas need a shared gateway or distributed limiter to enforce one global quota. The 65,536-byte body ceiling is sufficient for these compact JSON commands while bounding memory use. The default `MAX_TRANSACTION_AMOUNT_MINOR` of 1,000,000,000,000 (10 billion major currency units at two decimal places) is far below the signed PostgreSQL `BIGINT` limit but accommodates high-value transfers; deployments should lower it to business policy or raise it deliberately. `MAX_ACCOUNT_NAME_LENGTH=120` and `MAX_DESCRIPTION_LENGTH=500` cap stored user text while retaining the existing description size; `MAX_PAGE_SIZE=100` bounds query work. API keys use configurable `API_KEY_MIN_LENGTH=32` and `API_KEY_MAX_LENGTH=128` to require high-entropy tokens while allowing rotation formats.
+
+The application connects only as `ledger_runtime`, a login role created by Alembic from the password in the runtime `DATABASE_URL`. It inherits the restricted `ledger_app` grants and has no superuser, database-creation, or role-creation attributes. Set `MIGRATION_DATABASE_URL` to a separate administrative connection for `make migrate`; that variable is never passed into the API container. The runtime pool rejects any `DATABASE_URL` that does not identify `ledger_runtime`. Keep both URLs and all passwords out of source control.
+
 ## Idempotency
 
-`POST /transfers`, `POST /deposits`, `POST /withdrawals`, and `POST /transactions/{transaction_id}/reverse` require an `Idempotency-Key` header containing 1–255 ASCII letters, digits, dots, underscores, colons, or hyphens. Without authentication or client identities, keys share one service-wide scope. The key, SHA-256 request hash, HTTP status, and JSON response body live in `idempotency_keys`; this dedicated table is authoritative. The older nullable key columns on `transactions` remain for compatibility and are no longer read or written by application code.
+`POST /transfers`, `POST /deposits`, `POST /withdrawals`, and `POST /transactions/{transaction_id}/reverse` require an `Idempotency-Key` header containing 1–255 ASCII letters, digits, dots, underscores, colons, or hyphens. Keys are scoped to the authenticated API client, while the explicitly configured `legacy` client maps to the prior service-wide scope. The key, SHA-256 request hash, HTTP status, and JSON response body live in `idempotency_keys`; this dedicated table is authoritative. The older nullable key columns on `transactions` remain for compatibility and are no longer read or written by application code.
 
 The hash uses the validated operation name and Pydantic-normalized business fields serialized as compact JSON with sorted keys and null fields omitted. Equivalent validated payloads therefore hash the same regardless of input JSON key order. A live key with a different hash returns `409`. Key claims, financial writes, and the completed replay response commit in the same transaction. PostgreSQL uniqueness serializes simultaneous requests using a key; no separately committed in-progress marker exists.
 
@@ -121,7 +129,7 @@ Keys are retained for 24 hours from the latest successful claim. After that wind
 
 `POST /transactions/{transaction_id}/reverse` requires the same `Idempotency-Key` header as other financial write endpoints and accepts an optional `description`. It reverses deposits, withdrawals, and transfers by inserting a new `reversal` transaction linked through `reverses_transaction_id`, with the exact opposite amount for every original entry. The original transaction and entries remain immutable. Reversals cannot themselves be reversed. A missing transaction returns `404`; an already reversed transaction returns `409`.
 
-The original transaction row is locked while reversal eligibility is checked. The service then locks all affected balance rows in ascending account UUID order before inserting reversal entries and updating balances in one database transaction. The existing partial unique index on `transactions.reverses_transaction_id` is the database-level at-most-once guard; no migration is required. Reversal requests use the existing idempotency store, so the same key and request replay the original reversal response.
+Reversal eligibility is serialized with a transaction-scoped advisory lock keyed from the original transaction UUID, so the runtime role does not need `UPDATE` privilege on immutable transaction rows. The service then locks all affected balance rows in ascending account UUID order before inserting reversal entries and updating balances in one database transaction. The existing partial unique index on `transactions.reverses_transaction_id` remains the database-level at-most-once guard. Reversal requests use the existing idempotency store, so the same key and request replay the original reversal response.
 
 Reversals follow normal account rules: every affected account must be active, and each debit must remain within that account's configured overdraft limit. If spent counterparty funds would make a reversal exceed the limit, the complete reversal is rejected with `422`; the service does not grant extra overdraft or post partial reversal entries.
 
@@ -145,7 +153,9 @@ The CLI exits `0` when the ledger is consistent, `1` when discrepancies are foun
    cp .env.example .env
    ```
 
-2. (Optional, for local development outside Docker) Create a virtual environment and install dependencies:
+2. Replace every `REPLACE_WITH_...` value with a distinct random secret before starting the services. `DATABASE_URL` must use the `ledger_runtime` username and match `LEDGER_RUNTIME_PASSWORD`; `MIGRATION_DATABASE_URL` must use the PostgreSQL administrative account. URL-encode passwords embedded in either connection URL; a URL-safe random password such as `secrets.token_urlsafe(32)` needs no encoding. The migration provisions `ledger_runtime` from the password in `DATABASE_URL`. Do not pass the administrative URL to the API.
+
+3. (Optional, for local development outside Docker) Create a virtual environment and install dependencies:
 
    ```bash
    python -m venv .venv
@@ -157,7 +167,7 @@ The CLI exits `0` when the ledger is consistent, `1` when discrepancies are foun
    pip install -e ".[dev]"
    ```
 
-3. (Optional) Install pre-commit hooks:
+4. (Optional) Install pre-commit hooks:
 
    ```bash
    pre-commit install
@@ -171,6 +181,12 @@ Build and start PostgreSQL and the FastAPI service with Docker Compose:
 make up
 ```
 
+Apply the database schema and create the restricted runtime role:
+
+```bash
+make migrate
+```
+
 Verify the service and database connectivity:
 
 ```bash
@@ -181,12 +197,6 @@ Expected response (`200 OK`):
 
 ```json
 {"status":"ok","database":"ok"}
-```
-
-Apply the database schema before using the account endpoints:
-
-```bash
-make migrate
 ```
 
 Stop the services:

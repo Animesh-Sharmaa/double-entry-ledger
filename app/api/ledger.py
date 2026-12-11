@@ -8,9 +8,9 @@ from fastapi import APIRouter, Depends, Header, Query, Request, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, StringConstraints
 
+from app.config import get_settings
 from app.db.transaction import DatabaseUnavailableError
 from app.domain.entities import Entry, Transaction, TransactionType
-from app.domain.money import BIGINT_MAX
 from app.services.idempotency import IdempotencyContext, StoredHttpResponse, hash_request
 from app.services.ledger import (
     EntryPage,
@@ -22,8 +22,11 @@ from app.services.reversals import ReversalService
 
 router = APIRouter(tags=["ledger"])
 
-MovementAmount = Annotated[int, Field(strict=True, gt=0, le=BIGINT_MAX)]
-MovementDescription = Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)]
+_settings = get_settings()
+MovementAmount = Annotated[int, Field(strict=True, gt=0, le=_settings.max_transaction_amount_minor)]
+MovementDescription = Annotated[
+    str, StringConstraints(strip_whitespace=True, max_length=_settings.max_description_length)
+]
 IdempotencyKeyHeader = Annotated[
     str,
     Header(
@@ -179,6 +182,7 @@ def create_deposit(
     payload: MovementCreateRequest,
     idempotency_key: IdempotencyKeyHeader,
     service: Annotated[LedgerMovementService, Depends(get_movement_service)],
+    request: Request,
 ) -> JSONResponse:
     result = service.deposit_idempotent(
         account_id=payload.account_id,
@@ -190,6 +194,7 @@ def create_deposit(
                 "deposit", payload.model_dump(mode="json", exclude_none=True)
             ),
             response_factory=_movement_response_body,
+            client_id=request.state.idempotency_client_id,
         ),
     )
     return _stored_response(result)
@@ -200,6 +205,7 @@ def create_withdrawal(
     payload: MovementCreateRequest,
     idempotency_key: IdempotencyKeyHeader,
     service: Annotated[LedgerMovementService, Depends(get_movement_service)],
+    request: Request,
 ) -> JSONResponse:
     result = service.withdraw_idempotent(
         account_id=payload.account_id,
@@ -211,6 +217,7 @@ def create_withdrawal(
                 "withdrawal", payload.model_dump(mode="json", exclude_none=True)
             ),
             response_factory=_movement_response_body,
+            client_id=request.state.idempotency_client_id,
         ),
     )
     return _stored_response(result)
@@ -233,6 +240,7 @@ def reverse_transaction(
     transaction_id: UUID,
     idempotency_key: IdempotencyKeyHeader,
     service: Annotated[ReversalService, Depends(get_reversal_service)],
+    request: Request,
     payload: ReversalCreateRequest | None = None,
 ) -> JSONResponse:
     """Create one full reversal, replaying its saved response for duplicate keys."""
@@ -250,6 +258,7 @@ def reverse_transaction(
                 },
             ),
             response_factory=_transaction_response_body,
+            client_id=request.state.idempotency_client_id,
         ),
     )
     return _stored_response(response)
@@ -259,7 +268,7 @@ def reverse_transaction(
 def list_account_entries(
     account_id: UUID,
     service: Annotated[LedgerReadService, Depends(get_read_service)],
-    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    limit: Annotated[int, Query(ge=1, le=_settings.max_page_size)] = 50,
     cursor: str | None = None,
     from_date: datetime | None = None,
     to_date: datetime | None = None,

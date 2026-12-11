@@ -16,11 +16,14 @@ from fastapi.testclient import TestClient
 from httpx import Response
 
 from tests.financial_fixtures import create_financial_test_account
+from tests.security_helpers import AUTH_HEADERS
 
 
 @pytest.fixture()
 def api_client() -> Iterator[TestClient]:
-    with TestClient(create_app(Settings()), raise_server_exceptions=False) as client:
+    with TestClient(
+        create_app(Settings()), raise_server_exceptions=False, headers=AUTH_HEADERS
+    ) as client:
         yield client
 
 
@@ -57,7 +60,7 @@ def _transfer(
 
 
 def _balance(account_id: uuid.UUID) -> int:
-    with psycopg.connect(Settings().database_url) as connection:
+    with psycopg.connect(Settings().migration_database_url) as connection:
         row = connection.execute(
             "SELECT balance_minor FROM account_balances WHERE account_id = %s",
             (account_id,),
@@ -67,7 +70,7 @@ def _balance(account_id: uuid.UUID) -> int:
 
 
 def _transaction_counts(transaction_id: uuid.UUID) -> tuple[int, int, int]:
-    with psycopg.connect(Settings().database_url) as connection:
+    with psycopg.connect(Settings().migration_database_url) as connection:
         row = connection.execute(
             """
             SELECT COUNT(DISTINCT t.id), COUNT(e.id), COALESCE(SUM(e.amount_minor), 0)
@@ -82,7 +85,7 @@ def _transaction_counts(transaction_id: uuid.UUID) -> tuple[int, int, int]:
 
 
 def _reversal_count(transaction_id: uuid.UUID) -> int:
-    with psycopg.connect(Settings().database_url) as connection:
+    with psycopg.connect(Settings().migration_database_url) as connection:
         row = connection.execute(
             "SELECT COUNT(*) FROM transactions WHERE reverses_transaction_id = %s",
             (transaction_id,),
@@ -291,7 +294,7 @@ def test_failure_after_first_balance_update_rolls_back_reversal_and_key(
     assert "simulated failure" not in failed.text
     assert _reversal_count(original_id) == 0
     assert (_balance(source.id), _balance(destination.id)) == balances_before
-    with psycopg.connect(Settings().database_url) as connection:
+    with psycopg.connect(Settings().migration_database_url) as connection:
         record = connection.execute(
             "SELECT COUNT(*) FROM idempotency_keys WHERE key = %s", (key,)
         ).fetchone()

@@ -22,10 +22,10 @@ def _postgres_is_available(dsn: str) -> bool:
 
 @pytest.fixture(scope="module")
 def db_dsn() -> str:
-    """Return DATABASE_URL if PostgreSQL is reachable and migrated, otherwise skip."""
-    dsn = Settings().database_url
+    """Return the migration DSN for direct schema integrity checks."""
+    dsn = Settings().migration_database_url
     if not _postgres_is_available(dsn):
-        pytest.skip(f"PostgreSQL is not reachable at {dsn}")
+        pytest.skip("PostgreSQL migration connection is unavailable.")
     with psycopg.connect(dsn) as conn, conn.cursor() as cur:
         cur.execute("SELECT to_regclass('public.accounts')")
         row = cur.fetchone()

@@ -19,6 +19,7 @@ from app.api.errors import (
 from app.api.health import router as health_router
 from app.api.ledger import router as ledger_router
 from app.api.lifecycle import RequestDrainMiddleware, RequestLifecycle
+from app.api.security import SecurityMiddleware
 from app.api.transfers import router as transfers_router
 from app.config import Settings, get_settings
 from app.db.pool import close_pool, create_pool
@@ -55,8 +56,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 remaining = max(0.0, resolved_settings.app_shutdown_timeout_seconds - elapsed)
                 try:
                     await asyncio.to_thread(close_pool, pool, timeout=remaining)
-                except Exception:
-                    logger.exception("Failed to close the PostgreSQL connection pool cleanly.")
+                except Exception as exc:
+                    logger.warning(
+                        "Database pool shutdown failed (error_type=%s).", type(exc).__name__
+                    )
                 finally:
                     if hasattr(application.state, "db_pool"):
                         del application.state.db_pool
@@ -69,6 +72,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     application.state.request_lifecycle = lifecycle
+    application.add_middleware(SecurityMiddleware, settings=resolved_settings)
     application.add_middleware(RequestDrainMiddleware, lifecycle=lifecycle)
     application.add_exception_handler(RequestValidationError, handle_validation_error)
     application.add_exception_handler(StarletteHTTPException, handle_http_exception)

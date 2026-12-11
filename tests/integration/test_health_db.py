@@ -19,7 +19,7 @@ def test_health_endpoint_with_real_postgres() -> None:
     """Verify GET /health succeeds against a live PostgreSQL instance."""
     settings = Settings()
     if not _postgres_is_available(settings.database_url):
-        pytest.skip(f"PostgreSQL is not reachable at {settings.database_url}")
+        pytest.skip("PostgreSQL runtime connection is unavailable.")
 
     app = create_app(settings)
     with TestClient(app) as client:

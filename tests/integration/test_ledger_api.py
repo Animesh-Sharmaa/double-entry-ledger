@@ -12,11 +12,14 @@ from app.main import create_app
 from fastapi.testclient import TestClient
 
 from tests.financial_fixtures import create_financial_test_account
+from tests.security_helpers import AUTH_HEADERS
 
 
 @pytest.fixture()
 def api_client() -> Iterator[TestClient]:
-    with TestClient(create_app(Settings()), raise_server_exceptions=False) as client:
+    with TestClient(
+        create_app(Settings()), raise_server_exceptions=False, headers=AUTH_HEADERS
+    ) as client:
         yield client
 
 
@@ -37,7 +40,7 @@ def _create_account(
 
 
 def _balance(account_id: uuid.UUID) -> int:
-    with psycopg.connect(Settings().database_url) as connection:
+    with psycopg.connect(Settings().migration_database_url) as connection:
         row = connection.execute(
             "SELECT balance_minor FROM account_balances WHERE account_id = %s", (account_id,)
         ).fetchone()
@@ -50,7 +53,7 @@ def _idempotency_headers() -> dict[str, str]:
 
 
 def _delete_unused_account(account_id: uuid.UUID) -> None:
-    with psycopg.connect(Settings().database_url) as connection:
+    with psycopg.connect(Settings().migration_database_url) as connection:
         connection.execute(
             """
             DELETE FROM account_balances AS b
@@ -121,7 +124,7 @@ def test_failed_withdrawal_and_mid_write_error_are_atomic(
     assert too_large.status_code == 422
     assert _balance(account.id) == before
 
-    with psycopg.connect(Settings().database_url) as connection:
+    with psycopg.connect(Settings().migration_database_url) as connection:
         before_row = connection.execute("SELECT COUNT(*) FROM transactions").fetchone()
         assert before_row is not None
         before_count = before_row[0]
@@ -147,7 +150,7 @@ def test_failed_withdrawal_and_mid_write_error_are_atomic(
     assert failed.json()["error"]["code"] == "internal_error"
     assert "simulated system balance update failure" not in failed.text
     assert _balance(account.id) == before
-    with psycopg.connect(Settings().database_url) as connection:
+    with psycopg.connect(Settings().migration_database_url) as connection:
         after_row = connection.execute("SELECT COUNT(*) FROM transactions").fetchone()
         assert after_row is not None
         after_count = after_row[0]
@@ -189,7 +192,7 @@ def test_movement_rejects_missing_inactive_or_unsupported_accounts(
 def test_system_accounts_cannot_be_used_as_customer_movement_accounts(
     api_client: TestClient,
 ) -> None:
-    with psycopg.connect(Settings().database_url) as connection:
+    with psycopg.connect(Settings().migration_database_url) as connection:
         row = connection.execute(
             """
             SELECT id FROM accounts

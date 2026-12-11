@@ -12,12 +12,15 @@ from app.main import create_app
 from fastapi.testclient import TestClient
 
 from tests.financial_fixtures import create_financial_test_account
+from tests.security_helpers import AUTH_HEADERS
 
 
 @pytest.fixture()
 def api_client() -> Iterator[TestClient]:
     """Run the API against the configured, migrated PostgreSQL database."""
-    with TestClient(create_app(Settings()), raise_server_exceptions=False) as client:
+    with TestClient(
+        create_app(Settings()), raise_server_exceptions=False, headers=AUTH_HEADERS
+    ) as client:
         yield client
 
 
@@ -42,7 +45,7 @@ def _delete_accounts(account_ids: tuple[uuid.UUID, ...]) -> None:
     """Delete test accounts that have no committed ledger entries."""
     if not account_ids:
         return
-    with psycopg.connect(Settings().database_url) as connection:
+    with psycopg.connect(Settings().migration_database_url) as connection:
         connection.execute(
             """
             DELETE FROM account_balances AS b
@@ -62,7 +65,7 @@ def _delete_accounts(account_ids: tuple[uuid.UUID, ...]) -> None:
 
 
 def _read_balances(account_ids: tuple[uuid.UUID, ...]) -> dict[uuid.UUID, int]:
-    with psycopg.connect(Settings().database_url) as connection:
+    with psycopg.connect(Settings().migration_database_url) as connection:
         rows = connection.execute(
             """
             SELECT account_id, balance_minor
@@ -111,7 +114,7 @@ def test_successful_transfer_posts_two_balanced_entries_and_updates_balances(
 
     balances = _read_balances((source.id, destination.id))
     assert balances == {source.id: -50, destination.id: 170}
-    with psycopg.connect(Settings().database_url) as connection:
+    with psycopg.connect(Settings().migration_database_url) as connection:
         row = connection.execute(
             """
             SELECT COUNT(*), COALESCE(SUM(amount_minor), 0)
@@ -173,7 +176,7 @@ def test_transfer_rejects_inactive_accounts(api_client: TestClient, inactive_sid
     destination = _create_account()
     inactive_id = source.id if inactive_side == "source" else destination.id
     try:
-        with psycopg.connect(Settings().database_url) as connection:
+        with psycopg.connect(Settings().migration_database_url) as connection:
             connection.execute(
                 "UPDATE accounts SET status = 'frozen' WHERE id = %s",
                 (inactive_id,),
@@ -287,7 +290,7 @@ def test_intermediate_balance_failure_rolls_back_transaction_entries_and_first_u
             source.id: 500,
             destination.id: 25,
         }
-        with psycopg.connect(Settings().database_url) as connection:
+        with psycopg.connect(Settings().migration_database_url) as connection:
             row = connection.execute(
                 """
                 SELECT COUNT(*)

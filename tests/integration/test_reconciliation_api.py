@@ -14,10 +14,14 @@ from app.services.reconciliation import ReconciliationCheck, ReconciliationRepor
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from tests.security_helpers import AUTH_HEADERS
+
 
 @pytest.fixture()
 def api_client() -> Iterator[TestClient]:
-    with TestClient(create_app(Settings()), raise_server_exceptions=False) as client:
+    with TestClient(
+        create_app(Settings()), raise_server_exceptions=False, headers=AUTH_HEADERS
+    ) as client:
         yield client
 
 

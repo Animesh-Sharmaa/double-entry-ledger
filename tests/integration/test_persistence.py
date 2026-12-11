@@ -55,10 +55,13 @@ def _account(*, name: str = "Step 19 integration account", overdraft: int = 0) -
     )
 
 
-def _delete_accounts(pool: ConnectionPool[psycopg.Connection], ids: tuple[uuid.UUID, ...]) -> None:
+def _delete_accounts(ids: tuple[uuid.UUID, ...]) -> None:
     if not ids:
         return
-    with transaction_scope(pool) as connection, connection.cursor() as cursor:
+    with (
+        psycopg.connect(Settings().migration_database_url) as connection,
+        connection.cursor() as cursor,
+    ):
         cursor.execute("DELETE FROM account_balances WHERE account_id = ANY(%s)", (list(ids),))
         cursor.execute("DELETE FROM accounts WHERE id = ANY(%s)", (list(ids),))
 
@@ -93,7 +96,24 @@ def test_pool_connection_and_transaction_commit_rollback(
         with transaction_scope(db_pool) as connection:
             assert AccountRepository.get_by_id(connection, rolled_back.id) is None
     finally:
-        _delete_accounts(db_pool, (committed.id,))
+        _delete_accounts((committed.id,))
+
+
+def test_runtime_pool_uses_restricted_database_role(
+    db_pool: ConnectionPool[psycopg.Connection],
+) -> None:
+    with db_pool.connection() as connection:
+        row = connection.execute(
+            """
+            SELECT current_user,
+                   has_table_privilege(current_user, 'accounts', 'SELECT'),
+                   has_table_privilege(current_user, 'accounts', 'DELETE'),
+                   has_table_privilege(current_user, 'transactions', 'UPDATE'),
+                   (SELECT rolsuper OR rolcreatedb OR rolcreaterole
+                      FROM pg_roles WHERE rolname = current_user)
+            """
+        ).fetchone()
+    assert row == ("ledger_runtime", True, False, False, False)
 
 
 def test_pool_shutdown_keeps_checked_out_connection_until_it_is_returned() -> None:
@@ -215,4 +235,4 @@ def test_balance_rows_lock_in_stable_order_for_opposite_requests(
         assert forward_ids == expected
         assert reverse_ids == expected
     finally:
-        _delete_accounts(db_pool, ids)
+        _delete_accounts(ids)

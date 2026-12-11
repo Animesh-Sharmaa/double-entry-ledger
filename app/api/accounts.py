@@ -7,16 +7,23 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Request, status
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
+from app.config import get_settings
 from app.db.repositories import AccountBalance
 from app.db.transaction import DatabaseUnavailableError
 from app.domain.entities import Account, AccountStatus
 from app.domain.exceptions import ValidationError as DomainValidationError
-from app.domain.money import BIGINT_MAX, validate_currency
+from app.domain.money import validate_currency
 from app.services.accounts import AccountService
 
 router = APIRouter(prefix="/accounts", tags=["accounts"])
 
-AccountName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+_settings = get_settings()
+AccountName = Annotated[
+    str,
+    StringConstraints(
+        strip_whitespace=True, min_length=1, max_length=_settings.max_account_name_length
+    ),
+]
 
 
 class AccountCreateRequest(BaseModel):
@@ -24,7 +31,9 @@ class AccountCreateRequest(BaseModel):
 
     name: AccountName
     currency: str
-    overdraft_limit_minor: int = Field(default=0, strict=True, ge=0, le=BIGINT_MAX)
+    overdraft_limit_minor: int = Field(
+        default=0, strict=True, ge=0, le=_settings.max_transaction_amount_minor
+    )
 
     @field_validator("currency")
     @classmethod

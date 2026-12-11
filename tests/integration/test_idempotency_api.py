@@ -19,16 +19,21 @@ from app.db.transaction import transaction_scope
 from app.domain.entities import Account
 from app.main import create_app
 from app.maintenance import cleanup_expired_idempotency_keys
-from app.services.idempotency import IDEMPOTENCY_CLIENT_SCOPE
+from app.services.idempotency import IDEMPOTENCY_CLIENT_SCOPE, hash_request
 from fastapi.testclient import TestClient
 from httpx import Response
 
 from tests.financial_fixtures import create_financial_test_account
+from tests.security_helpers import AUTH_HEADERS, LEGACY_API_KEY, TEST_API_KEYS
 
 
 @pytest.fixture()
 def api_client() -> Iterator[TestClient]:
-    with TestClient(create_app(Settings()), raise_server_exceptions=False) as client:
+    with TestClient(
+        create_app(Settings(api_keys=TEST_API_KEYS)),
+        raise_server_exceptions=False,
+        headers=AUTH_HEADERS,
+    ) as client:
         yield client
 
 
@@ -64,7 +69,7 @@ def _post(
 
 
 def _balance(account_id: uuid.UUID) -> int:
-    with psycopg.connect(Settings().database_url) as connection:
+    with psycopg.connect(Settings().migration_database_url) as connection:
         row = connection.execute(
             "SELECT balance_minor FROM account_balances WHERE account_id = %s", (account_id,)
         ).fetchone()
@@ -73,7 +78,7 @@ def _balance(account_id: uuid.UUID) -> int:
 
 
 def _transactions_and_entries(account_id: uuid.UUID) -> tuple[int, int]:
-    with psycopg.connect(Settings().database_url) as connection:
+    with psycopg.connect(Settings().migration_database_url) as connection:
         row = connection.execute(
             """
             SELECT COUNT(DISTINCT t.id), COUNT(e.id)
@@ -88,7 +93,7 @@ def _transactions_and_entries(account_id: uuid.UUID) -> tuple[int, int]:
 
 
 def _transaction_entry_totals(transaction_id: uuid.UUID) -> tuple[int, int]:
-    with psycopg.connect(Settings().database_url) as connection:
+    with psycopg.connect(Settings().migration_database_url) as connection:
         row = connection.execute(
             "SELECT COUNT(*), COALESCE(SUM(amount_minor), 0) FROM entries "
             "WHERE transaction_id = %s",
@@ -99,14 +104,14 @@ def _transaction_entry_totals(transaction_id: uuid.UUID) -> tuple[int, int]:
 
 
 def _idempotency_record(key: str) -> tuple[str, int | None, dict[str, Any] | None] | None:
-    with psycopg.connect(Settings().database_url) as connection:
+    with psycopg.connect(Settings().migration_database_url) as connection:
         row = connection.execute(
             """
             SELECT request_hash, response_status, response_body
             FROM idempotency_keys
             WHERE client_id = %s AND key = %s
             """,
-            (IDEMPOTENCY_CLIENT_SCOPE, key),
+            ("test-client", key),
         ).fetchone()
     return None if row is None else (row[0], row[1], row[2])
 
@@ -316,6 +321,82 @@ def test_different_keys_execute_independently(api_client: TestClient) -> None:
     assert _balance(account.id) == 20
 
 
+def test_same_idempotency_key_is_isolated_between_api_clients(api_client: TestClient) -> None:
+    source = _create_account(balance_minor=1_000)
+    destination = _create_account()
+    payload = {
+        "source_account_id": str(source.id),
+        "destination_account_id": str(destination.id),
+        "amount_minor": 100,
+    }
+    key = str(uuid.uuid4())
+
+    first = api_client.post("/transfers", json=payload, headers={"Idempotency-Key": key})
+    second = api_client.post(
+        "/transfers",
+        json=payload,
+        headers={
+            "Idempotency-Key": key,
+            "X-API-Key": "Second_Test_Key_0123456789_abcdefghijklmnopqrstuvwxyz",
+        },
+    )
+
+    assert first.status_code == second.status_code == 201
+    assert first.json()["id"] != second.json()["id"]
+    assert _transactions_and_entries(source.id) == (3, 3)
+    assert _balance(source.id) == 800
+
+
+def test_legacy_client_can_replay_pre_authentication_idempotency_record(
+    api_client: TestClient,
+) -> None:
+    key = str(uuid.uuid4())
+    payload = {
+        "source_account_id": str(uuid.uuid4()),
+        "destination_account_id": str(uuid.uuid4()),
+        "amount_minor": 100,
+    }
+    request_hash = hash_request("transfer", payload)
+    stored_response = {"id": str(uuid.uuid4()), "legacy_replay": True}
+    pool = create_pool(Settings())
+    pool.open(wait=True, timeout=5.0)
+    try:
+        with transaction_scope(pool) as connection:
+            claim = IdempotencyKeyRepository.claim(
+                connection,
+                client_id=IDEMPOTENCY_CLIENT_SCOPE,
+                key=key,
+                request_hash=request_hash,
+                retention_seconds=24 * 60 * 60,
+            )
+            assert claim.is_new
+            assert (
+                IdempotencyKeyRepository.save_response(
+                    connection,
+                    client_id=IDEMPOTENCY_CLIENT_SCOPE,
+                    key=key,
+                    response_status=201,
+                    response_body=stored_response,
+                )
+                is not None
+            )
+
+        replay = api_client.post(
+            "/transfers",
+            json=payload,
+            headers={"Idempotency-Key": key, "X-API-Key": LEGACY_API_KEY},
+        )
+        assert replay.status_code == 201
+        assert replay.json() == stored_response
+    finally:
+        with transaction_scope(pool) as connection:
+            connection.execute(
+                "DELETE FROM idempotency_keys WHERE client_id = %s AND key = %s",
+                (IDEMPOTENCY_CLIENT_SCOPE, key),
+            )
+        close_pool(pool)
+
+
 def test_expired_key_can_execute_again_and_cleanup_keeps_financial_history(
     api_client: TestClient,
 ) -> None:
@@ -325,14 +406,14 @@ def test_expired_key_can_execute_again_and_cleanup_keeps_financial_history(
     first = _post(api_client, "deposit", payload, key)
     first_id = uuid.UUID(first.json()["id"])
 
-    with psycopg.connect(Settings().database_url) as connection:
+    with psycopg.connect(Settings().migration_database_url) as connection:
         connection.execute(
             """
             UPDATE idempotency_keys
             SET created_at = now() - INTERVAL '25 hours'
             WHERE client_id = %s AND key = %s
             """,
-            (IDEMPOTENCY_CLIENT_SCOPE, key),
+            ("test-client", key),
         )
 
     second = _post(api_client, "deposit", payload, key)
@@ -344,21 +425,21 @@ def test_expired_key_can_execute_again_and_cleanup_keeps_financial_history(
     assert _transaction_entry_totals(first_id) == (2, 0)
     assert _transaction_entry_totals(second_id) == (2, 0)
 
-    with psycopg.connect(Settings().database_url) as connection:
+    with psycopg.connect(Settings().migration_database_url) as connection:
         connection.execute(
             """
             UPDATE idempotency_keys
             SET created_at = now() - INTERVAL '25 hours'
             WHERE client_id = %s AND key = %s
             """,
-            (IDEMPOTENCY_CLIENT_SCOPE, key),
+            ("test-client", key),
         )
 
     pool = create_pool(Settings())
     pool.open(wait=True, timeout=5.0)
     try:
         with (
-            psycopg.connect(Settings().database_url) as blocker,
+            psycopg.connect(Settings().migration_database_url) as blocker,
             blocker.transaction(),
         ):
             blocker.execute(
@@ -367,7 +448,7 @@ def test_expired_key_can_execute_again_and_cleanup_keeps_financial_history(
                     WHERE client_id = %s AND key = %s
                     FOR UPDATE
                     """,
-                (IDEMPOTENCY_CLIENT_SCOPE, key),
+                ("test-client", key),
             )
             with transaction_scope(pool) as connection:
                 skipped = connection.execute(
@@ -392,7 +473,7 @@ def test_expired_key_can_execute_again_and_cleanup_keeps_financial_history(
         close_pool(pool)
 
     assert _idempotency_record(key) is None
-    with psycopg.connect(Settings().database_url) as connection:
+    with psycopg.connect(Settings().migration_database_url) as connection:
         row = connection.execute(
             """
             SELECT COUNT(*) FROM transactions WHERE id = ANY(%s)

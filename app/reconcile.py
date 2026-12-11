@@ -49,7 +49,11 @@ def main() -> int:
         report = ReconciliationService(pool).reconcile()
         return print_report(report, sys.stdout)
     except (DatabaseUnavailableError, DatabaseConcurrencyError, psycopg.Error, PoolTimeout) as exc:
-        print(f"Reconciliation could not complete: {exc}", file=sys.stderr)
+        print(
+            "Reconciliation could not complete "
+            f"(error_type={type(exc).__name__}, sqlstate={getattr(exc, 'sqlstate', None)}).",
+            file=sys.stderr,
+        )
         return 2
     finally:
         close_pool(pool)

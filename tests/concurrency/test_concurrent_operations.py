@@ -28,6 +28,8 @@ from fastapi.testclient import TestClient
 from psycopg import sql
 from psycopg_pool import ConnectionPool
 
+from tests.security_helpers import AUTH_HEADERS
+
 
 @pytest.fixture(scope="module")
 def db_pool() -> Iterator[ConnectionPool[psycopg.Connection]]:
@@ -297,7 +299,9 @@ def test_lock_timeout_rolls_back_and_maps_to_service_unavailable() -> None:
     assert before_transactions is not None
 
     with (
-        TestClient(create_app(settings), raise_server_exceptions=False) as client,
+        TestClient(
+            create_app(settings), raise_server_exceptions=False, headers=AUTH_HEADERS
+        ) as client,
         psycopg.connect(settings.database_url) as blocker,
     ):
         pool = cast(ConnectionPool[psycopg.Connection], cast(FastAPI, client.app).state.db_pool)
@@ -407,7 +411,7 @@ def test_bypassing_row_locks_reproduces_a_lost_update_in_isolated_schema(
     """A scratch schema proves stale read/absolute writes diverge from its ledger."""
     schema_name = f"step23_negative_{uuid.uuid4().hex}"
     schema = sql.Identifier(schema_name)
-    with psycopg.connect(Settings().database_url, autocommit=True) as connection:
+    with psycopg.connect(Settings().migration_database_url, autocommit=True) as connection:
         connection.execute(sql.SQL("CREATE SCHEMA {}").format(schema))
         connection.execute(
             sql.SQL(
@@ -431,6 +435,12 @@ def test_bypassing_row_locks_reproduces_a_lost_update_in_isolated_schema(
             sql.SQL("INSERT INTO {}.balances VALUES ('customer', 100), ('system', 0)").format(
                 schema
             )
+        )
+        connection.execute(sql.SQL("GRANT USAGE ON SCHEMA {} TO ledger_runtime").format(schema))
+        connection.execute(
+            sql.SQL(
+                "GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA {} TO ledger_runtime"
+            ).format(schema)
         )
 
     barrier = Barrier(2)
@@ -477,7 +487,7 @@ def test_bypassing_row_locks_reproduces_a_lost_update_in_isolated_schema(
     try:
         with ThreadPoolExecutor(max_workers=2) as executor:
             transaction_ids = list(executor.map(lambda _: unsafe_unlocked_withdrawal(), range(2)))
-        with psycopg.connect(Settings().database_url) as connection:
+        with psycopg.connect(Settings().migration_database_url) as connection:
             customer = connection.execute(
                 sql.SQL(
                     "SELECT balance_minor FROM {}.balances WHERE account_id = 'customer'"
@@ -501,5 +511,5 @@ def test_bypassing_row_locks_reproduces_a_lost_update_in_isolated_schema(
         assert all(total == 0 for _, total in totals)
         assert customer[0] != 100 + customer_ledger[0]
     finally:
-        with psycopg.connect(Settings().database_url, autocommit=True) as connection:
+        with psycopg.connect(Settings().migration_database_url, autocommit=True) as connection:
             connection.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(schema))

@@ -16,7 +16,7 @@ from app.services.reconciliation import (
 
 @pytest.fixture()
 def connection() -> Iterator[psycopg.Connection]:
-    connection = psycopg.connect(Settings().database_url)
+    connection = psycopg.connect(Settings().migration_database_url)
     connection.execute(
         """
         CREATE TEMP TABLE accounts (

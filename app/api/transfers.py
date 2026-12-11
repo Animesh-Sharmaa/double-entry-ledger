@@ -8,16 +8,19 @@ from fastapi import APIRouter, Depends, Header, Request, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, StringConstraints
 
+from app.config import get_settings
 from app.db.transaction import DatabaseUnavailableError
 from app.domain.entities import TransactionType
-from app.domain.money import BIGINT_MAX
 from app.services.idempotency import IdempotencyContext, StoredHttpResponse, hash_request
 from app.services.transfers import TransferResult, TransferService
 
 router = APIRouter(tags=["transfers"])
 
-TransferAmount = Annotated[int, Field(strict=True, gt=0, le=BIGINT_MAX)]
-TransferDescription = Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)]
+_settings = get_settings()
+TransferAmount = Annotated[int, Field(strict=True, gt=0, le=_settings.max_transaction_amount_minor)]
+TransferDescription = Annotated[
+    str, StringConstraints(strip_whitespace=True, max_length=_settings.max_description_length)
+]
 IdempotencyKeyHeader = Annotated[
     str,
     Header(
@@ -107,6 +110,7 @@ def create_transfer(
     payload: TransferCreateRequest,
     idempotency_key: IdempotencyKeyHeader,
     service: Annotated[TransferService, Depends(get_transfer_service)],
+    request: Request,
 ) -> JSONResponse:
     """Execute once per Idempotency-Key and replay the stored transfer response."""
     result = service.transfer_idempotent(
@@ -120,6 +124,7 @@ def create_transfer(
                 "transfer", payload.model_dump(mode="json", exclude_none=True)
             ),
             response_factory=_response_body,
+            client_id=request.state.idempotency_client_id,
         ),
     )
     return _stored_response(result)
