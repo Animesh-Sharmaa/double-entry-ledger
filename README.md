@@ -263,3 +263,27 @@ coverage findings and maps each financial invariant to tests in
 the Step 30-specific PostgreSQL scenarios can be run with
 `pytest tests/integration/test_advanced_testing.py` after configuring PostgreSQL and applying the
 project migrations. Those scenarios create and drop only databases with a `ledger_step30_` prefix.
+
+## Performance Engineering (Step 31)
+
+The repeatable Locust suite in [`locustfile.py`](locustfile.py) includes uniform transfers,
+hot-account transfers, and a mixed workload of transfers, balance reads, account history, and
+transaction reads. The runner starts an isolated API process, creates a fresh temporary PostgreSQL
+database for each case, funds synthetic accounts through normal ledger deposits, and removes only
+those temporary databases afterward. It compares pool maximums of 10 and 20 and captures request
+throughput, p50/p95/p99 latency, errors, and sampled pool wait/usage. It also profiles service calls
+with Python's built-in `cProfile` and runs `EXPLAIN (ANALYZE, BUFFERS)` on account history,
+transaction entries, and ordered balance locks.
+
+Install the development dependencies, ensure the project's PostgreSQL container is reachable on
+port 5433 with its configured migration and runtime roles, then run:
+
+```powershell
+$env:LEDGER_PERF_DURATION_SECONDS = "15"
+$env:LEDGER_PERF_USERS = "24"
+python -m scripts.run_performance
+```
+
+The command prints JSON measurements and does not use or reset the persistent `ledger` database.
+Details of the measured environment, results, query plans, and pool-sizing decision are in
+[`docs/31-performance-report.md`](docs/31-performance-report.md).
