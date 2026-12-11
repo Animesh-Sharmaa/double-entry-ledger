@@ -2,320 +2,196 @@
 
 [![CI](https://github.com/Animesh-Sharmaa/double-entry-ledger/actions/workflows/ci.yml/badge.svg)](https://github.com/Animesh-Sharmaa/double-entry-ledger/actions/workflows/ci.yml)
 
-A double-entry ledger backend service designed so that money is never created or lost, even under concurrent requests, retries, and failures.
+A Python HTTP service for recording account movements as balanced, append-only ledger transactions. It uses PostgreSQL constraints and transactional service code to protect ledger integrity under concurrent writes, request retries, and failures. This repository is a learning and demonstration service; its local Docker deployment is not a claim of production certification or a payment-rail integration.
 
-> **Current Status:** Step 27 (Error Handling and Resilience) — Consistent safe errors and bounded request draining.
+## What it does
 
-## Technology Stack
+- Opens customer accounts and reports their current stored balance.
+- Posts transfers, deposits, and withdrawals as at least two signed entries whose amounts sum to zero.
+- Updates stored balance snapshots in the same database transaction as the ledger posting.
+- Serializes concurrent writers with ordered PostgreSQL row locks and enforces account overdraft limits.
+- Supports request idempotency, full immutable reversals, keyset-paginated account history, and read-only reconciliation.
+- Requires an API key for application endpoints except process health and database readiness.
+- Emits structured JSON logs and Prometheus-format process metrics.
 
-- **Language:** Python 3.12+
-- **API Framework:** FastAPI + Uvicorn
-- **Database:** PostgreSQL 16
-- **Database Driver:** Psycopg 3 (`psycopg` + `psycopg-pool`, synchronous)
-- **Validation & Config:** Pydantic v2 + `pydantic-settings`
-- **Testing:** Pytest
-- **Code Quality:** Ruff (lint & format), mypy (strict type checking), pre-commit
-- **Containerization:** Docker & Docker Compose
+The ledger stores integer minor units (for example, 1250 means 12.50 in a two-decimal currency). The current seeded cash-in/out system account is USD, so deposits and withdrawals are available only for USD unless a system account is provisioned through an intentional schema/seed change. Account records accept three-letter uppercase currency codes, but this does not imply foreign-exchange or multi-currency movement support.
 
-## Project Structure
+### Guarantees and scope
 
-```text
-.
-├── app/
-│   ├── api/            # FastAPI routers and Pydantic schemas
-│   ├── domain/         # Pure domain logic (no DB/framework imports)
-│   ├── services/       # Service orchestration layer
-│   ├── db/             # Connection pool, repositories, migrations/
-│   ├── config.py       # Environment-based settings
-│   └── main.py         # FastAPI app factory & lifespan
-├── tests/
-│   ├── unit/
-│   ├── integration/
-│   └── concurrency/
-├── scripts/            # Utility and operational scripts
-├── docs/               # Architecture and design documentation
-├── Dockerfile
-├── docker-compose.yml
-├── Makefile
-├── pyproject.toml
-├── .env.example
-└── .pre-commit-config.yaml
+For writes made through this service and its restricted runtime database role, financial transactions, entries, balance snapshot updates, and successful idempotency responses are committed or rolled back together. PostgreSQL checks and deferred triggers enforce important row and transaction-entry invariants; services enforce operation eligibility and keep snapshots in sync. Reconciliation independently detects discrepancies. These mechanisms are not a substitute for restricting database-owner access: a privileged operator can bypass application-role protections.
+
+There is no UI, customer identity system, external payment rail, multi-service architecture, asynchronous posting, account sharding, entry partitioning, or outbox. See [limitations and scaling](docs/DESIGN.md#limitations-and-future-scaling).
+
+## Technology and architecture
+
+- Python 3.12; FastAPI and Uvicorn.
+- PostgreSQL 16; Psycopg 3 synchronous pool and handwritten parameterized SQL.
+- Alembic migrations; Pydantic v2 settings and request schemas.
+- Pytest, Hypothesis, Ruff, Mypy, and Locust.
+- Multi-stage Docker image, Docker Compose, and GitHub Actions CI.
+
+```mermaid
+flowchart LR
+    Client[HTTP client] -->|X-API-Key| API[FastAPI API and middleware]
+    API --> Services[Service use cases]
+    Services --> Domain[Domain rules and value objects]
+    Services --> Persistence[Psycopg pool and SQL repositories]
+    Persistence --> DB[(PostgreSQL)]
+    API --> Metrics[JSON logs and Prometheus metrics]
+    Persistence --> Metrics
+    Ops[Operator] -->|migrations / reconciliation| DB
 ```
 
-## Persistence Layer
+The code is split into `app/api` (HTTP schemas, routes, middleware), `app/services` (use-case orchestration), `app/domain` (framework- and database-independent financial rules), and `app/db` (Psycopg pool, SQL repositories, reconciliation SQL, and migrations). More detail and diagrams are in [DESIGN.md](docs/DESIGN.md).
 
-Application SQL lives in `app/db/`. Repositories accept an existing Psycopg connection so a service can coordinate multiple reads and writes inside one `transaction_scope`. Successful scopes commit; exceptions roll back and are re-raised. The account-balance repository locks requested rows in account UUID order, so callers using the same rows in opposite directions acquire locks consistently.
+## Start locally with Docker Compose
 
-The persistence layer covers accounts, balance snapshots, transactions, entries, and idempotency-key records. It does not implement transfer orchestration or idempotency replay policy.
+Prerequisites: Docker Engine with Compose v2, Python 3.12+ for local tooling, and GNU Make (or `mingw32-make` on Windows). A running API and PostgreSQL are supplied by Compose.
 
-## Accounts API
-
-After applying migrations, the API supports:
-
-- `POST /accounts` — create an active customer account and initialize its stored balance to zero.
-- `GET /accounts/{account_id}` — retrieve account details.
-- `GET /accounts/{account_id}/balance` — retrieve its stored balance in integer minor units.
-
-Example request:
-
-```json
-{
-  "name": "Primary wallet",
-  "currency": "USD",
-  "overdraft_limit_minor": 0
-}
-```
-
-Account creation returns `201 Created`. Unknown account IDs return `404`; invalid inputs return `422`; conflicting account IDs return `409`.
-
-## Transfers API
-
-`POST /transfers` moves a positive integer amount in minor units between two distinct active accounts of the same currency. The source must remain within its configured overdraft limit. The response includes the transaction ID and both signed ledger entries. A transfer and its balance updates commit together; an error rolls the entire operation back.
-
-Example request:
-
-```json
-{
-  "source_account_id": "7e2fe6b4-e7d5-4c38-a3e0-7f2b66a0fd52",
-  "destination_account_id": "b35ea1a7-65cc-4c07-adfb-2c736bfb3a51",
-  "amount_minor": 1250,
-  "description": "Invoice 42"
-}
-```
-
-Successful transfers return `201 Created`. Unknown accounts return `404`; invalid transfers, including insufficient funds, return `422`.
-
-## Deposits, Withdrawals, and Ledger Reads
-
-- `POST /deposits` credits an active account and posts the matching debit to the existing `cash-in/out` system account.
-- `POST /withdrawals` debits an active account within its overdraft limit and posts the matching credit to `cash-in/out`.
-- `POST /transactions/{transaction_id}/reverse` creates a full reversal with opposite entries and an immutable link to the original transaction.
-- `GET /transactions/{transaction_id}` returns the transaction and its ledger entries.
-- `GET /accounts/{account_id}/entries` returns account history in descending `(created_at, id)` order with keyset pagination.
-
-Movement requests contain `account_id`, positive `amount_minor`, and an optional `description`. Each successful movement and both balance updates commit in one transaction scope. The seeded `cash-in/out` account currently supports USD; movements in another currency return `422` until a corresponding system account is provisioned through the existing seed/schema policy.
-
-Entry history accepts `limit` from 1 to 100 (default 50), an opaque `cursor`, `from_date` (inclusive), `to_date` (exclusive), and `transaction_type` (`deposit`, `withdrawal`, `transfer`, or `reversal`). Dates must include a timezone and `from_date` must precede `to_date`. Malformed cursors and invalid filters return `422`; an unknown account returns `404`.
-
-## Concurrency and Database Timeouts
-
-Transfers, deposits, and withdrawals lock all affected `account_balances` rows with `SELECT ... FOR UPDATE` in ascending account UUID order. Each operation validates and updates balances while holding those locks, then commits the transaction header, entries, and balance changes together. PostgreSQL enforces configurable `DB_LOCK_TIMEOUT_MS` (default 2000) and `DB_STATEMENT_TIMEOUT_MS` (default 10000). Lock timeouts, statement timeouts, and detected deadlocks preserve their SQLSTATE in persistence errors and return `503` after rollback.
-
-## Error Handling and Resilience
-
-All API failures use the same JSON envelope: `{"error":{"code":"...","message":"...","details":...}}`. Validation failures return `422` with field locations and validation rule codes; submitted values and Pydantic input/context data are omitted. Domain input and eligibility errors return `422`, missing resources `404`, conflicts `409`, transient database availability and concurrency failures `503`, and unexpected or integrity failures `500`. Codes such as `request_validation_error`, `insufficient_funds`, `database_unavailable`, `database_lock_timeout`, `database_statement_timeout`, `database_deadlock`, and `internal_error` are stable client-facing identifiers. Server-side failures are logged with the error code, exception type and traceback; request bodies and query strings are not logged. Responses never contain database exceptions, SQL, connection strings, or stack traces.
-
-Database operations fail fast. The application does not automatically retry financial writes: a timeout or lost connection can make a commit outcome uncertain, so blind retries could duplicate work. Financial write endpoints require `Idempotency-Key`; callers retrying after a `503` must reuse the same key and identical request. Account creation has no idempotency mechanism, so callers should resolve an uncertain result before resubmitting it. Psycopg connection failures and pool exhaustion map to `503`; lock timeout, statement timeout, and deadlock SQLSTATEs remain distinct error codes. Transaction scopes roll back on failures. No partial ledger transaction, entries, balance update, or incomplete idempotency claim is committed.
-
-During graceful shutdown, middleware refuses new HTTP requests with a structured `503` and waits for accepted requests to finish for up to `APP_SHUTDOWN_TIMEOUT_SECONDS` (default 10 seconds). The application then closes the Psycopg pool within the remaining shutdown budget. Psycopg leaves checked-out connections open until returned; a connection is never forcibly closed while its transaction is using it. If a request exceeds the drain deadline, shutdown proceeds and the pool closes that connection only after it is returned. The ASGI server is responsible for stopping new socket accepts and applying its own graceful-shutdown deadline.
-
-## API Security
-
-Every route except `GET /health` and `GET /ready` requires one `X-API-Key` header. Configure keys as semicolon-separated `client-id=key` pairs in `API_KEYS`; client IDs contain 1–64 letters, digits, dots, underscores, or hyphens, and keys contain 32–128 URL-safe characters. Keep keys in `.env` or a secret manager, rotate by temporarily configuring old and new keys together, then remove the old key. A client ID named `legacy` retains access to pre-Step-28 service-wide idempotency records; other clients have separate idempotency scopes. Invalid or missing credentials return `401`. Authentication compares SHA-256 digests in constant time and never logs submitted keys.
-
-The default per-client limit is 100 requests per 60 seconds (`RATE_LIMIT_REQUESTS`, `RATE_LIMIT_WINDOW_SECONDS`); rejected requests return `429` with `Retry-After`. This is a conservative starting quota for a single-instance API and should be tuned to expected client throughput. The limiter is in memory and applies per API process. Deployments with multiple workers or replicas need a shared gateway or distributed limiter to enforce one global quota. The 65,536-byte body ceiling is sufficient for these compact JSON commands while bounding memory use. The default `MAX_TRANSACTION_AMOUNT_MINOR` of 1,000,000,000,000 (10 billion major currency units at two decimal places) is far below the signed PostgreSQL `BIGINT` limit but accommodates high-value transfers; deployments should lower it to business policy or raise it deliberately. `MAX_ACCOUNT_NAME_LENGTH=120` and `MAX_DESCRIPTION_LENGTH=500` cap stored user text while retaining the existing description size; `MAX_PAGE_SIZE=100` bounds query work. API keys use configurable `API_KEY_MIN_LENGTH=32` and `API_KEY_MAX_LENGTH=128` to require high-entropy tokens while allowing rotation formats.
-
-The application connects only as `ledger_runtime`, a login role created by Alembic from the password in the runtime `DATABASE_URL`. It inherits the restricted `ledger_app` grants and has no superuser, database-creation, or role-creation attributes. Set `MIGRATION_DATABASE_URL` to a separate administrative connection for `make migrate`; that variable is never passed into the API container. The runtime pool rejects any `DATABASE_URL` that does not identify `ledger_runtime`. Keep both URLs and all passwords out of source control.
-
-## Idempotency
-
-`POST /transfers`, `POST /deposits`, `POST /withdrawals`, and `POST /transactions/{transaction_id}/reverse` require an `Idempotency-Key` header containing 1–255 ASCII letters, digits, dots, underscores, colons, or hyphens. Keys are scoped to the authenticated API client, while the explicitly configured `legacy` client maps to the prior service-wide scope. The key, SHA-256 request hash, HTTP status, and JSON response body live in `idempotency_keys`; this dedicated table is authoritative. The older nullable key columns on `transactions` remain for compatibility and are no longer read or written by application code.
-
-The hash uses the validated operation name and Pydantic-normalized business fields serialized as compact JSON with sorted keys and null fields omitted. Equivalent validated payloads therefore hash the same regardless of input JSON key order. A live key with a different hash returns `409`. Key claims, financial writes, and the completed replay response commit in the same transaction. PostgreSQL uniqueness serializes simultaneous requests using a key; no separately committed in-progress marker exists.
-
-Keys are retained for 24 hours from the latest successful claim. After that window, the same key is treated as new and may execute the financial operation again. Schedule `python -m app.maintenance` at least daily to remove expired key/response records in bounded batches; cleanup skips locked rows and never deletes financial transactions or entries. The Alembic retention migration adds a creation-time index, permits the cleanup role to delete only idempotency records, and checks at commit that newly claimed keys have a complete response. It does not remove existing financial data.
-
-## Reversals
-
-`POST /transactions/{transaction_id}/reverse` requires the same `Idempotency-Key` header as other financial write endpoints and accepts an optional `description`. It reverses deposits, withdrawals, and transfers by inserting a new `reversal` transaction linked through `reverses_transaction_id`, with the exact opposite amount for every original entry. The original transaction and entries remain immutable. Reversals cannot themselves be reversed. A missing transaction returns `404`; an already reversed transaction returns `409`.
-
-Reversal eligibility is serialized with a transaction-scoped advisory lock keyed from the original transaction UUID, so the runtime role does not need `UPDATE` privilege on immutable transaction rows. The service then locks all affected balance rows in ascending account UUID order before inserting reversal entries and updating balances in one database transaction. The existing partial unique index on `transactions.reverses_transaction_id` remains the database-level at-most-once guard. Reversal requests use the existing idempotency store, so the same key and request replay the original reversal response.
-
-Reversals follow normal account rules: every affected account must be active, and each debit must remain within that account's configured overdraft limit. If spent counterparty funds would make a reversal exceed the limit, the complete reversal is rejected with `422`; the service does not grant extra overdraft or post partial reversal entries.
-
-## Reconciliation
-
-`GET /admin/reconciliation` and `python -m app.reconcile` run the same read-only reconciliation service. The report checks per-currency global totals, transaction entry counts, sums and single-currency membership, stored versus calculated account balances, missing or orphan references and balance rows, reversal links and at-most-once relationships, and whether reversal entries exactly negate the original entries. The API returns `consistent` or `inconsistent`, per-check pass/fail results, counts, and discrepancy identifiers with relevant stored/calculated values. No reconciliation path changes accounts, balances, transactions, or entries.
-
-The CLI exits `0` when the ledger is consistent, `1` when discrepancies are found, and `2` when the check cannot complete because of a database/connection failure. Each run uses a repeatable-read, read-only PostgreSQL snapshot so all checks examine the same point in time. Queries aggregate in PostgreSQL and use the existing transaction and account entry indexes; global checks necessarily scan ledger data, and discrepancies are returned in full rather than silently truncated. Run large reconciliations during a suitable low-traffic period; a separate replica or incremental strategy may be appropriate as the ledger grows.
-
-## Prerequisites
-
-- Python 3.12+
-- Docker & Docker Compose
-- GNU Make (or `mingw32-make` on Windows)
-
-## Environment Setup
-
-1. Copy the example environment file:
+1. Create local configuration and replace every placeholder with unique values. Never commit `.env`.
 
    ```bash
    cp .env.example .env
    ```
 
-2. Replace every `REPLACE_WITH_...` value with a distinct random secret before starting the services. `DATABASE_URL` must use the `ledger_runtime` username and match `LEDGER_RUNTIME_PASSWORD`; `MIGRATION_DATABASE_URL` must use the PostgreSQL administrative account. URL-encode passwords embedded in either connection URL; a URL-safe random password such as `secrets.token_urlsafe(32)` needs no encoding. The migration provisions `ledger_runtime` from the password in `DATABASE_URL`. Do not pass the administrative URL to the API.
+   On PowerShell:
 
-3. (Optional, for local development outside Docker) Create a virtual environment and install dependencies:
-
-   ```bash
-   python -m venv .venv
-   # Linux/macOS:
-   source .venv/bin/activate
-   # Windows (PowerShell):
-   .\.venv\Scripts\Activate.ps1
-
-   pip install -e ".[dev]"
+   ```powershell
+   Copy-Item .env.example .env
    ```
 
-4. (Optional) Install pre-commit hooks:
+   `DATABASE_URL` must use `ledger_runtime` and the same password as `LEDGER_RUNTIME_PASSWORD`. `MIGRATION_DATABASE_URL` uses the PostgreSQL admin account and is passed only to the one-shot migration container. URL-encode any non-URL-safe password characters. `API_KEYS` is one or more `client-id=key` pairs separated by semicolons; use a 32–128 character URL-safe random key. `.env.example` documents all settings and defaults.
+
+2. Build and start services:
 
    ```bash
-   pre-commit install
+   docker compose up -d --build
+   docker compose ps
    ```
 
-## Starting the Project
+   Compose waits for PostgreSQL health, runs one `alembic upgrade head` migration job, then starts the API after that job succeeds. The API container receives only the restricted runtime database URL. The database data is stored in the named `postgres_data` volume; normal `docker compose down` preserves it. Do not use `docker compose down --volumes` if you need to keep the data.
 
-Build and start PostgreSQL, run one migration job, and then start the FastAPI service:
+3. Check liveness/readiness and create an account:
 
-```bash
-docker compose up -d --build
-docker compose ps
-```
+   ```bash
+   curl http://localhost:8000/health
+   curl http://localhost:8000/ready
+   curl -X POST http://localhost:8000/accounts \
+     -H "X-API-Key: $API_KEY" -H "Content-Type: application/json" \
+     -d '{"name":"Primary wallet","currency":"USD","overdraft_limit_minor":0}'
+   ```
 
-If the host ports in `.env` are already in use, set `POSTGRES_PORT` and/or `API_PORT` there to
-available ports before starting Compose. The API and migration job connect to PostgreSQL over the
-Compose network using the `db` service name, so changing the published host port does not change
-their database URL.
+   API endpoints other than `/health` and `/ready` require `X-API-Key`. Shell variable `API_KEY` should contain one configured key value (not the `client-id=` prefix). The application also exposes authenticated FastAPI docs at `/docs` and the generated schema at `/openapi.json`.
 
-The API waits for PostgreSQL health and successful completion of the one-shot `migrate` service.
-That single service applies Alembic migrations before the API starts; the API does not run a
-migration process. The administrative `MIGRATION_DATABASE_URL` is supplied only to the migration
-container. The API receives only the restricted `ledger_runtime` URL. Do not run `make migrate`
-concurrently with Compose startup.
+4. Stop services while preserving the database volume:
 
-The multi-stage runtime image contains application dependencies without development tools and
-runs as UID 10001 (`ledger`). Secrets and environment-specific values are injected at runtime and
-are not Docker build arguments or image contents. The image health check probes `/health` for
-process liveness, while Compose checks `/ready` for database readiness. Compose allows 25 seconds
-for graceful shutdown, covering the API's in-flight request drain.
+   ```bash
+   docker compose down
+   ```
 
-Verify the service and database connectivity:
+Set `POSTGRES_PORT` and `API_PORT` in `.env` to change published host ports. Service-to-service connections continue to use `db:5432`. The runtime image uses a non-root UID, contains runtime dependencies only, and gets secrets at container runtime rather than from image build arguments. This Compose setup is a reproducible single-host deployment example, not a production operations platform.
 
-```bash
-curl http://localhost:8000/health
-curl http://localhost:8000/ready
-```
+## Configuration
 
-`/health` is a liveness check for the API process and does not depend on PostgreSQL. `/ready` checks the configured runtime database pool and returns `503` while PostgreSQL is unavailable.
+Copy `.env.example` and configure values for the selected environment. The application reads these settings (`POSTGRES_*` are consumed by the database container/Compose):
 
-Expected responses (`200 OK`):
+| Variable | Purpose / default |
+| --- | --- |
+| `APP_NAME`, `APP_ENV`, `LOG_LEVEL` | Service title, environment label, and logging threshold (`double-entry-ledger`, `development`, `INFO`) |
+| `DATABASE_URL` | Required application connection using `ledger_runtime` |
+| `MIGRATION_DATABASE_URL` | Administrative connection used by Alembic; keep out of API runtime |
+| `API_KEYS` | Semicolon-separated `client-id=key` values; no default key |
+| `API_KEY_MIN_LENGTH`, `API_KEY_MAX_LENGTH` | Accepted key length bounds (32 and 128) |
+| `RATE_LIMIT_REQUESTS`, `RATE_LIMIT_WINDOW_SECONDS` | In-memory per-process sliding window (100 / 60) |
+| `MAX_REQUEST_BODY_BYTES` | Request body cap (65,536) |
+| `MAX_TRANSACTION_AMOUNT_MINOR` | Positive financial request cap (1,000,000,000,000) |
+| `MAX_ACCOUNT_NAME_LENGTH`, `MAX_DESCRIPTION_LENGTH` | Text input limits (120 / 500) |
+| `MAX_PAGE_SIZE` | Maximum history page size (100) |
+| `DB_POOL_MIN_SIZE`, `DB_POOL_MAX_SIZE`, `DB_POOL_TIMEOUT_SECONDS` | Psycopg pool sizing and checkout timeout (2 / 10 / 5 seconds) |
+| `DB_LOCK_TIMEOUT_MS`, `DB_STATEMENT_TIMEOUT_MS` | PostgreSQL session lock and statement limits (2,000 / 10,000 ms) |
+| `APP_SHUTDOWN_TIMEOUT_SECONDS` | HTTP drain and pool shutdown budget (10 seconds) |
+| `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` | PostgreSQL container bootstrap configuration |
+| `LEDGER_RUNTIME_PASSWORD` | Password Alembic provisions for the restricted runtime role |
+| `POSTGRES_HOST`, `POSTGRES_PORT` | Host-side local PostgreSQL endpoint in `.env.example` |
+| `API_PORT` | Compose-published API host port (default 8000) |
 
-```json
-{"status":"ok"}
-{"status":"ready","database":"ok"}
-```
+The sample credentials are placeholders only. Generate distinct secrets for administrator, runtime, and API credentials. Do not put credentials in shell history, commits, image layers, or support logs.
 
-Inspect the applied migration revision without exposing credentials:
+## Database migrations
 
-```bash
-docker compose exec -T db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT version_num FROM alembic_version"'
-```
-
-To build only the production image:
-
-```bash
-docker build --tag double-entry-ledger:local .
-```
-
-The Docker build context excludes environment files, database files, Git metadata, tests, caches,
-and benchmark tooling. Do not pass credentials through Docker build arguments. Provide them through
-the runtime environment, `.env`, or a secret manager. For password values used to construct
-PostgreSQL URLs in Compose, use URL-safe random strings (for example, `secrets.token_urlsafe(32)`).
-
-Restart the API without changing the PostgreSQL volume:
+From a configured local Python environment, apply migrations with:
 
 ```bash
-docker compose restart api
-curl http://localhost:8000/ready
+make migrate
 ```
 
-`docker compose down` stops the services and preserves `postgres_data`. Avoid `docker compose down
---volumes` when you need to keep the development database.
+This runs `python -m alembic upgrade head` using `MIGRATION_DATABASE_URL`. In Compose, the `migrate` service performs the same migration before API startup; do not run a second migration process concurrently during startup. Latest repository revision is `0004_runtime_role` (the Alembic head). Migrations define tables, constraints, triggers, system accounts, restricted roles, idempotency retention, and the runtime login. See [schema and constraints](docs/DESIGN.md#database-schema-and-integrity).
 
-## Observability
+## API quick reference
 
-Application logs are single-line JSON records with a UTC timestamp, level, event, logger, and safe message. HTTP completion and financial-operation records carry `request_id`; financial-operation logs and successful financial responses identify the committed transaction. Send an `X-Request-ID` containing 1–128 ASCII letters, digits, `.`, `_`, `:`, or `-` to correlate a request; invalid or duplicate values are replaced with a generated UUID. The response always includes `X-Request-ID`. Request bodies, API keys, passwords, and database URLs are not logged.
+| Method and path | Purpose |
+| --- | --- |
+| `POST /accounts` | Create a customer account |
+| `GET /accounts/{account_id}` | Read account details |
+| `GET /accounts/{account_id}/balance` | Read stored balance in minor units |
+| `POST /transfers` | Atomic transfer between active same-currency accounts |
+| `POST /deposits`, `POST /withdrawals` | Post cash movement against the USD system account |
+| `GET /transactions/{transaction_id}` | Read transaction and entries |
+| `POST /transactions/{transaction_id}/reverse` | Create one full reversal |
+| `GET /accounts/{account_id}/entries` | Read filtered, cursor-paginated account history |
+| `GET /admin/reconciliation` | Run read-only ledger integrity checks |
+| `GET /health`, `GET /ready` | Public process liveness and database readiness |
+| `GET /metrics` | Authenticated Prometheus exposition |
 
-`GET /metrics` returns Prometheus text exposition (protected by the same `X-API-Key` authentication as other application endpoints). It exposes `http_requests_total` split by method, route template, and status; `http_requests_success_total` and `http_requests_failure_total`; `http_request_duration_seconds`; `ledger_transfers_total` split by result; `ledger_db_lock_wait_seconds`; `ledger_db_pool_connections` split by used, idle, and maximum; and `ledger_db_pool_requests_waiting`. Routes use FastAPI templates so account IDs and other path values do not become metric labels. Metrics are process-local and reset when the service restarts.
+Financial amounts are integer minor units, not decimal currency strings. Financial write routes require an `Idempotency-Key`. For example:
 
-Inspect the endpoint locally with a configured API key:
+```bash
+curl -X POST http://localhost:8000/transfers \
+  -H "X-API-Key: $API_KEY" -H "Idempotency-Key: transfer-invoice-42" \
+  -H "Content-Type: application/json" \
+  -d '{"source_account_id":"7e2fe6b4-e7d5-4c38-a3e0-7f2b66a0fd52","destination_account_id":"b35ea1a7-65cc-4c07-adfb-2c736bfb3a51","amount_minor":1250,"description":"Invoice 42"}'
+```
+
+The response contains the transaction ID and two signed entries: `-1250` on the source and `+1250` on the destination. Repeating the same key and normalized request replays the saved response; reusing it with different request content returns `409`. See [API reference and examples](docs/API.md) and the [generated OpenAPI JSON](docs/openapi.json). Authentication is implemented by middleware and is described in API.md; it is not currently declared as a security scheme in the generated OpenAPI document.
+
+## Health, logs, and metrics
+
+- `GET /health` is public process liveness and does not query PostgreSQL.
+- `GET /ready` is public and checks PostgreSQL; it returns `503` if the pool is unavailable.
+- `X-Request-ID` is accepted when safe, otherwise a UUID is generated; the same value is returned in the response header and included in request logs.
+- Logs are single-line structured JSON and omit API keys, request bodies, passwords, and database URLs.
+- `GET /metrics` is authenticated and returns Prometheus text with HTTP counts and latency, transfer outcomes, pool state, and measured database lock-wait histograms. Metrics are in-memory per process and reset on restart.
+
+Inspect metrics with:
 
 ```bash
 curl -H "X-API-Key: $API_KEY" http://localhost:8000/metrics
 ```
 
-Use `/health` for process liveness and `/ready` for database readiness in container or orchestrator probes. A `200` from `/health` does not guarantee the database is ready; `/ready` returns `503` when the pool is missing or cannot execute its connectivity check. Both endpoints return safe status only and disclose no connection details.
+## Testing and quality checks
 
-Stop the services:
+Install development dependencies in an isolated virtual environment:
 
 ```bash
-make down
+python -m venv .venv
+python -m pip install -e ".[dev]"
 ```
 
-## Makefile Commands
-
-| Command | Description |
-| :--- | :--- |
-| `make up` | Build and start PostgreSQL, the one-shot migration, and API containers |
-| `make down` | Stop and remove containers while retaining the PostgreSQL volume |
-| `make ps` | Show status of Docker Compose services |
-| `make logs` | Tail Docker Compose logs |
-| `make test` | Run the Pytest suite |
-| `make lint` | Run Ruff linter |
-| `make format` | Format code with Ruff |
-| `make format-check` | Check code formatting without modifying files |
-| `make typecheck` | Run mypy strict type checking |
-| `make check` | Run lint, format-check, typecheck, and tests |
-
-## Running Tests and Quality Checks
+Configure the PostgreSQL service and both database URLs, apply migrations, then run:
 
 ```bash
 make migrate
+make test
 make lint
 make format-check
 make typecheck
-make test
 ```
 
-Or run all checks together:
+`make test` runs unit, PostgreSQL integration, and concurrency tests. Integration tests require the configured PostgreSQL service and the role/database prerequisites documented in [the advanced testing strategy](docs/30-advanced-testing.md). GitHub Actions provides a separate ephemeral PostgreSQL service and runs migrations, the full tests, Ruff, Mypy, Compose validation, and Docker image build. `make check` combines lint, format check, typecheck, and tests.
 
-```bash
-make check
-```
+## Performance testing
 
-## Advanced Testing (Step 30)
-
-Hypothesis property sequences, transfer failure injection, backend interruption/recovery, and
-negative locking/constraint proofs run against disposable PostgreSQL databases. The suite reports
-coverage findings and maps each financial invariant to tests in
-[`docs/30-advanced-testing.md`](docs/30-advanced-testing.md). Run the full suite with `make test`;
-the Step 30-specific PostgreSQL scenarios can be run with
-`pytest tests/integration/test_advanced_testing.py` after configuring PostgreSQL and applying the
-project migrations. Those scenarios create and drop only databases with a `ledger_step30_` prefix.
-
-## Performance Engineering (Step 31)
-
-The repeatable Locust suite in [`locustfile.py`](locustfile.py) includes uniform transfers,
-hot-account transfers, and a mixed workload of transfers, balance reads, account history, and
-transaction reads. The runner starts an isolated API process, creates a fresh temporary PostgreSQL
-database for each case, funds synthetic accounts through normal ledger deposits, and removes only
-those temporary databases afterward. It compares pool maximums of 10 and 20 and captures request
-throughput, p50/p95/p99 latency, errors, and sampled pool wait/usage. It also profiles service calls
-with Python's built-in `cProfile` and runs `EXPLAIN (ANALYZE, BUFFERS)` on account history,
-transaction entries, and ordered balance locks.
-
-Install the development dependencies, ensure the project's PostgreSQL container is reachable on
-port 5433 with its configured migration and runtime roles, then run:
+With development dependencies installed and the PostgreSQL host/roles configured, run the isolated Locust workloads:
 
 ```powershell
 $env:LEDGER_PERF_DURATION_SECONDS = "15"
@@ -323,13 +199,8 @@ $env:LEDGER_PERF_USERS = "24"
 python -m scripts.run_performance
 ```
 
-The command prints JSON measurements and does not use or reset the persistent `ledger` database.
-Details of the measured environment, results, query plans, and pool-sizing decision are in
-[`docs/31-performance-report.md`](docs/31-performance-report.md).
+The runner provisions disposable databases, seeds synthetic accounts through ledger operations, and tests uniform transfers, hot-account contention, and mixed reads/writes. It reports RPS, request count, p50/p95/p99 latency, errors, pool samples, a `cProfile` sample, and `EXPLAIN ANALYZE` plans. It does not target the persistent `ledger` database. The measured local comparison found that pool max 20 reduced throughput versus max 10 in all three tested workload scenarios. See the full environment, measurements, and limitations in [docs/31-performance-report.md](docs/31-performance-report.md); the short local runs are not production capacity guarantees.
 
-## CI
+## Operations and design
 
-GitHub Actions applies migrations to a disposable PostgreSQL 16 service, runs the complete
-PostgreSQL-backed test suite, Ruff lint and formatting, and Mypy, validates Compose configuration,
-and builds the production runtime image. CI's test credentials are used only by its ephemeral
-service and are not included in source images.
+The [operations runbook](docs/operations-runbook.md) covers startup, migrations, reconciliation, observability, backups, recovery, and troubleshooting. [DESIGN.md](docs/DESIGN.md) records the domain model, transaction and locking flow, schema, security choices, known trade-offs, and proposed future scaling directions.
